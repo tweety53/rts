@@ -50,6 +50,17 @@ One JSON file, the same shape for every stack: scope, then unit, then the keys i
 Keys are content hashes over paths relative to the repository, so every worktree can share one
 file. The stack's name and rules version are part of each key.
 
+Runs in several worktrees can use the file at the same time:
+
+- A result recorded in one worktree counts in another only when every input has the same
+  content there, because the key is made of that content.
+- Recording is one locked step (the lock is the `<state>.lock` file beside it): the file is read
+  again, the run's results are added and it is replaced, so no run drops what another recorded
+  while its tests ran.
+- A save replaces the file in one step, so a run selecting meanwhile reads either the old file
+  or the new one, never half of one.
+- Two worktrees can still run the same stale unit at the same time; both results are recorded.
+
 A stack that learns inputs by running (next section) also keeps, per unit, the list of inputs the
 last green runs used: one list for each of the last four versions of the unit's code.
 

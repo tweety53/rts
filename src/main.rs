@@ -210,23 +210,23 @@ fn execute(stack: &dyn Stack, command: Command) -> Result<i32> {
             };
             let since = since.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s));
             let results = stack.read_results(&results, since)?;
-            let mut state = State::load(&store.state)?;
-            let recorded = engine::record(
-                &*analysis,
-                &mut state,
-                &scope(&store),
-                &results,
-                asked.as_ref(),
-                complete,
-            )?;
-            state.save(&store.state)?;
+            let recorded = State::update(&store.state, |state| {
+                engine::record(
+                    &*analysis,
+                    state,
+                    &scope(&store),
+                    &results,
+                    asked.as_ref(),
+                    complete,
+                )
+            })?;
             print(report::recorded(stack.name(), &recorded, None))?;
         }
         Command::Seed { store } => {
             let analysis = stack.analyze()?;
-            let mut state = State::load(&store.state)?;
-            let seeded = engine::seed(&*analysis, &mut state, &scope(&store))?;
-            state.save(&store.state)?;
+            let seeded = State::update(&store.state, |state| {
+                engine::seed(&*analysis, state, &scope(&store))
+            })?;
             print(json!({ "stack": stack.name(), "seeded": seeded }))?;
         }
         Command::Analyze { units } => {

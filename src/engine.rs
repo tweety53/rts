@@ -231,18 +231,19 @@ pub fn run(
         .collect();
     let execution = stack.execute(&units, &watch)?;
 
-    // Other worktrees may have recorded into the shared file while the tests ran.
-    let mut state = State::load(state_path)?;
+    // Other worktrees may have recorded into the shared file while the tests ran, and may be
+    // recording right now: the results go into the file as it is at this moment.
     let asked = units.into_iter().collect();
-    let recorded = record(
-        &*analysis,
-        &mut state,
-        scope,
-        &execution.results,
-        Some(&asked),
-        execution.complete,
-    )?;
-    state.save(state_path)?;
+    let recorded = State::update(state_path, |state| {
+        record(
+            &*analysis,
+            state,
+            scope,
+            &execution.results,
+            Some(&asked),
+            execution.complete,
+        )
+    })?;
     emit(report::recorded(
         stack.name(),
         &recorded,

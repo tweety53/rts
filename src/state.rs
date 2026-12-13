@@ -2,7 +2,7 @@
 //! The format is the same for every stack.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -68,16 +68,37 @@ impl State {
         }
     }
 
-    /// Replaces the file in one step, so a reader never sees half of it.
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
+    /// Replaces the file in one step, so a reader never sees half of it. Call it through
+    /// [`State::update`], or a run recording at the same time can be lost.
+    fn save(&self, path: &Path) -> Result<()> {
+        create_parent(path)?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(format!(".{}.tmp", std::process::id()));
         fs::write(&tmp, serde_json::to_vec(self)?)
             .with_context(|| format!("writing {}", path.display()))?;
         fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    }
+
+    /// Loads the file, applies `change` and saves it, as one step no other run can get into.
+    ///
+    /// Runs in several worktrees share the file and finish at any moment. Without the lock two
+    /// of them could load the same content, and the one saving last would drop what the other
+    /// recorded. The lock is held on a file of its own beside the state, since the state file
+    /// itself is replaced on every save; it is never removed, so that every run locks the same
+    /// one. Readers need no lock: a save replaces the file in one step.
+    pub fn update<T>(path: &Path, change: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        create_parent(path)?;
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = File::create(&lock_path)
+            .with_context(|| format!("creating {}", Path::new(&lock_path).display()))?;
+        lock.lock()
+            .with_context(|| format!("locking {}", Path::new(&lock_path).display()))?;
+
+        let mut state = State::load(path)?;
+        let changed = change(&mut state)?;
+        state.save(path)?;
+        Ok(changed)
     }
 
     pub fn unit(&self, scope: &str, unit: &str) -> Option<&UnitState> {
@@ -122,6 +143,13 @@ impl State {
     }
 }
 
+fn create_parent(path: &Path) -> Result<()> {
+    match path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(dir) => fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display())),
+        None => Ok(()),
+    }
+}
+
 impl UnitState {
     pub fn knows(&self, key: &str) -> bool {
         self.keys.iter().any(|k| k.key == key)
@@ -160,6 +188,40 @@ mod tests {
         assert_eq!(test.keys[0].outcome, Outcome::Green);
         assert_eq!(test.last["reach"], "h");
         assert!(loaded.unit(":app:smokeTest", "a/T").is_none());
+    }
+
+    /// Several worktrees share one file and finish at any moment: no run may lose another's
+    /// results.
+    #[test]
+    fn runs_that_record_at_the_same_time_keep_each_others_results() {
+        const RUNS: usize = 8;
+        const UNITS: usize = 25;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+
+        std::thread::scope(|threads| {
+            for run in 0..RUNS {
+                let path = &path;
+                threads.spawn(move || {
+                    for unit in 0..UNITS {
+                        State::update(path, |state| {
+                            state.remember(
+                                "",
+                                &format!("run{run}/T{unit}"),
+                                "k".into(),
+                                Outcome::Green,
+                                BTreeMap::new(),
+                            );
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+
+        let state = State::load(&path).unwrap();
+        assert_eq!(state.scopes[""].len(), RUNS * UNITS);
     }
 
     #[test]
