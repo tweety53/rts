@@ -1,0 +1,72 @@
+# Concepts
+
+## Keys
+
+Every test unit gets a key: a hash of everything that can change its outcome. The key is made of
+named components (a unit's own code, its resources, the build files, and so on). A unit is stale
+when its current key has no remembered result, and the components that differ from last time are
+the reported reason.
+
+Each language stack decides what a unit is and what it depends on, and knows how to build and run
+it. Selection, recording, the state file and the output are shared.
+
+## Commands
+
+The form is always `rts <stack> <command>`. The stack's options say where the project is.
+
+| Command | Does |
+|---------|------|
+| `run` | builds, selects, runs only the stale units, records the green ones |
+| `select [--out FILE] [--explain]` | prints the stale units and why; `--out` writes them as the stack's own test filter |
+| `record --results PATH [--selected FILE] [--complete] [--since SECONDS]` | remembers the results of a run you started yourself |
+| `seed` | declares every unit up to date without running it |
+| `analyze [--units]` | shows how the units are classified |
+
+Shared options: `--state FILE` (required except for `analyze`) and `--scope TEXT`, which keeps
+test tasks apart and defaults to the stack's own.
+
+## Output
+
+One JSON object per step, with the same fields for every stack. `run` prefixes its two lines with
+`rts: ` because the build tool's output shares the stream.
+
+```json
+{"stack":"jvm","units":800,"stale":200,"expected_to_run":40,"kinds":{"boot":8,"pure":30,"slice":2},"reasons":{"boot:loaded":8,"pure:reach":28,"pure:new":2,"slice:reach":2}}
+{"stack":"jvm","green":39,"failing":["com.acme.FooTest"],"absent":0,"no_result":160,"seconds":34.5,"exit":1}
+```
+
+- `stale`: units with no remembered result for their current key.
+- `expected_to_run`: stale units minus those that produced no result last time (helpers, tests
+  the task excludes). `kinds` and `reasons` count these.
+- `reasons`: `<kind>:<components that changed>`, or `new`.
+- `absent`: asked to run in a completed run and produced no result; not asked again until they
+  change.
+- `no_result`: the same in a run that did not complete; still stale.
+
+## State
+
+One JSON file, the same shape for every stack: scope, then unit, then the keys it is known under
+(at most 64, each `green`, `absent` or `seed`) and the component hashes behind the latest key.
+Keys are content hashes over paths relative to the repository, so every worktree can share one
+file. The stack's name and rules version are part of each key.
+
+A stack that learns inputs by running (next section) also keeps, per unit, the list of inputs the
+last green runs used: one list for each of the last four versions of the unit's code.
+
+## Derived and observed inputs
+
+A stack can find a unit's inputs in two ways, and may use both:
+
+- **Derived**, without running anything: `Analysis::components`. The jvm stack works this way
+  for every test class but those that start the whole application.
+- **Observed**, by watching the unit run: the stack returns what each unit used with its result,
+  and `Analysis::observed` hashes the current values of those inputs. A unit is then up to date
+  when its derived components are unchanged and everything it used last time still has the
+  same value. Code that has never been watched always runs. The go stack works this way for
+  every package, the jvm stack for full-context test classes.
+
+`Analysis::observes` says per unit which of the two applies. An observed unit is remembered only
+by `run`: `record` cannot know what it used, and `seed` leaves it out.
+
+Observation is sound for the same reason as in any build cache: with the code and every input
+read so far unchanged, the unit reads the same next input.
