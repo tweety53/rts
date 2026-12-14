@@ -2,7 +2,8 @@
 //!
 //! A unit is a top-level test class, named as Gradle names it (`com.acme.FooTest`). Its
 //! dependencies come from compiled bytecode; see `model` for the rules. A test class that
-//! starts the whole application is also watched running: see `windows`.
+//! starts the whole application is also watched running, and one with a container of its own
+//! for the SQL it sends: see `windows`.
 
 mod classfile;
 mod gradle;
@@ -10,15 +11,19 @@ mod junit;
 mod members;
 mod model;
 mod settings;
+mod sql;
 mod windows;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use clap::Args;
 
+use crate::hash::Hashes;
 use crate::scratch::Scratch;
 use crate::stack::{Analysis, Execution, Stack, UnitResult};
 use gradle::Gradle;
@@ -47,6 +52,8 @@ pub struct Jvm {
     layout: Layout,
     task: Option<String>,
     gradle_args: Vec<String>,
+    /// The units of the last analysis that are watched for their SQL alone.
+    sql_only: RefCell<HashSet<String>>,
 }
 
 impl Jvm {
@@ -59,6 +66,7 @@ impl Jvm {
             )?,
             task: target.task,
             gradle_args: target.gradle_args,
+            sql_only: RefCell::default(),
         })
     }
 
@@ -66,6 +74,14 @@ impl Jvm {
         self.task
             .as_deref()
             .context("the jvm stack needs --task here, e.g. --task :app:smokeTest")
+    }
+
+    /// The module as the task sees it, when a task is named.
+    fn layout(&self) -> Result<Layout> {
+        Ok(match &self.task {
+            Some(task) => self.layout.clone().for_task(gradle::split_task(task)?.1),
+            None => self.layout.clone(),
+        })
     }
 
     fn gradle(&self) -> Gradle<'_> {
@@ -95,13 +111,40 @@ impl Stack for Jvm {
         self.task.clone().unwrap_or_default()
     }
 
+    /// Compiles, and has Gradle write down what the build gives the task. That file stands
+    /// for the build files it was written from, so it is marked with their hash once Gradle
+    /// has finished.
     fn prepare(&self) -> Result<i32> {
-        self.gradle()
-            .compile(self.task()?, self.layout.target.as_deref())
+        let task = self.task()?;
+        let layout = self.layout()?;
+        let places = layout.told();
+        if let Some((told, from)) = &places {
+            for stale in [told, from] {
+                let _ = fs::remove_file(stale);
+            }
+        }
+        let build_files = layout.build_files(&Hashes::default())?;
+        let code = self
+            .gradle()
+            .compile(task, self.layout.target.as_deref(), &Scratch::new()?)?;
+        if code == 0
+            && let Some((told, from)) = &places
+            && told.is_file()
+        {
+            fs::write(from, build_files).with_context(|| format!("writing {}", from.display()))?;
+        }
+        Ok(code)
     }
 
     fn analyze(&self) -> Result<Box<dyn Analysis>> {
-        Ok(Box::new(Model::load(self.layout.clone())?))
+        let model = Model::load(self.layout()?)?;
+        *self.sql_only.borrow_mut() = model
+            .units()
+            .iter()
+            .filter(|unit| model.kind(unit) == model::SQL_WATCHED)
+            .cloned()
+            .collect();
+        Ok(Box::new(model))
     }
 
     /// One Gradle invocation of the task, narrowed to these units. When some are watched, the
@@ -114,7 +157,7 @@ impl Stack for Jvm {
         if !watch.is_empty() {
             let dirs = self.main_class_dirs();
             let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-            windows::prepare(&home, &dirs)?;
+            windows::prepare(&home, &self.layout.root, &dirs)?;
         }
         let filter: String = units
             .iter()
@@ -141,11 +184,16 @@ impl Stack for Jvm {
         if !watch.is_empty() {
             let mut seen = windows::read(&home.join("windows"))?;
             for unit in watch {
-                let (Some(result), Some((inputs, starts))) =
+                let (Some(result), Some((mut inputs, mut starts))) =
                     (execution.results.get_mut(unit), seen.classes.remove(unit))
                 else {
                     continue;
                 };
+                if self.sql_only.borrow().contains(unit) {
+                    (inputs, starts) = windows::sql_only(inputs, starts);
+                } else if !windows::saw_code(&inputs, &starts, &seen.starts) {
+                    continue;
+                }
                 for start in &starts {
                     if let Some(methods) = seen.starts.get(start) {
                         execution.shared.insert(start.clone(), methods.clone());

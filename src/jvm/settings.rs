@@ -30,6 +30,13 @@ pub fn is_settings_file(name: &str) -> bool {
         && matches!(extension, "yml" | "yaml" | "properties")
 }
 
+/// The profile a settings file is for (`application-local.yml`), if it is for one.
+pub fn profile(name: &str) -> Option<&str> {
+    let (stem, _) = name.rsplit_once('.')?;
+    stem.strip_prefix("application-")
+        .filter(|profile| !profile.is_empty())
+}
+
 /// The entries of a settings file, or `None` when it cannot be told apart key by key: it does
 /// not parse, or it uses what makes one place of the file stand for another (anchors, aliases,
 /// merge keys, tags).

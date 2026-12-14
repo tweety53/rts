@@ -28,24 +28,27 @@ How a key is built:
    | Kind | Sign | Extra dependencies |
    |------|------|--------------------|
    | `pure` | none of the below | none |
-   | `container` | references Testcontainers | migrations |
+   | `container` | references Testcontainers | the migrations its SQL can be touched by (see [Migrations](#migrations)) |
    | `slice` | a Spring annotation | the set of annotated main classes, the application's resources |
    | `boot` | `@SpringBootTest` | see [Full-context tests](#full-context-tests) |
 
 5. **Hash the components**:
    - `reach`: the class files reached.
-   - `build`: the Gradle build files and `buildSrc`.
+   - `build`: what the build gives the test task (see [The build](#the-build)).
+   - `selection`: the task's own test-name patterns that can match the class.
    - `spring-config` (slice): the reach of the `@SpringBootConfiguration` Spring finds by
      walking up from the test's package. Nothing references it, so step 3 cannot find it.
    - For tests that read files, and all non-pure tests:
      - `literal-paths`: existing files and directories named by a string constant, plus the
-       top-level resource entry holding each.
+       top-level resource entry holding each. A directory of migrations named the way a
+       migration tool is told where to look (`filesystem:…/db/migration`) is left to
+       `migrations` where the test's SQL is watched.
      - `named-resources`: resources whose file name appears in a string constant.
      - `ambient-resources`: resources nobody names; they belong to every file-reading test.
    - `unbounded`: for tests that can start a process or open a socket, the whole module.
-   - `migrations`, `spring-structure`, `app-resources`: as in the table. `app-resources` is
-     every main resource, and test resources at the top level or under `META-INF`, where a
-     framework finds files by convention.
+   - `spring-structure`, `app-resources`: as in the table. `app-resources` is every main
+     resource, and test resources at the top level or under `META-INF`, where a framework
+     finds files by convention.
 
 Running: the stale classes are passed to the real test task as a filter, through a Gradle init
 script, so no build file is touched. The filter goes where Gradle puts `--tests`, so it narrows
@@ -54,6 +57,115 @@ that list. Gradle reads the filter when the task starts, from a file the `RTS_IN
 environment variable names, so a new selection does not cost a new configuration of the build.
 A class with a passing report is remembered; a failing one is not; one with no report is
 dismissed only when Gradle finished normally.
+
+## The build
+
+A build file matters to a test through what the build gives the test task, so that is what
+`build` holds. Before each run, in the same Gradle invocation that compiles, an init script has
+Gradle write it down (`build/rts/inputs-<task>.txt`):
+
+- the Gradle version, the Java the tests run on, the JVM arguments, the system properties and
+  the environment variables the task sets, its working directory and fork settings, the test
+  framework and its tag filters;
+- every entry of the test class path: a library by its path in Gradle's cache and its size,
+  the output of another module of the build by its content;
+- the module's own resources where the build rewrote them on the way (a filtered file).
+
+The task's test-name patterns are told apart per class (`selection`): a task that lists its
+classes one by one gets a new line with every new test class, and that line is nobody else's.
+
+So an edit to a build script that changes none of this re-runs nothing: a new lint task, a
+reordered block, a plugin for another module. The file is used only while the build files are
+the ones it was written from; `select` after an edit, before the next `run`, falls back to the
+build files themselves (the root and module build scripts, `gradle.properties`, everything
+under `gradle/`, `buildSrc`).
+
+Taken for granted: build logic that acts while the test task runs without being one of the
+task's settings (a `doFirst` block, a finalizer, a listener) is not seen.
+
+## Migrations
+
+Which migrations (`db/migration` under a resources directory) can matter to a test is told
+from the names in the SQL it sends. `boot` and `container` tests are watched for that: every
+class of a JDBC driver, pool or wrapper that is handed a statement reports it, and the names
+in it are kept per test class: every word, with the words a dot joins it to. A name in a
+statement that can change or remove rows is marked as such, and so is one that only stands
+inside quoted text.
+
+Every `.sql` migration is read for the objects it changes and for how objects hang together:
+
+| A migration that | counts for the tests whose SQL |
+|------------------|-------------------------------|
+| creates, alters, drops, indexes or writes rows of a table | names the table |
+| does so to a table another table refers to, other than by only adding to it | names the referring table, or one referring to that through tables that hold rows |
+| does so to a table that refers to another and holds rows, other than by only adding to it | changes or removes rows of the table referred to, or of one it refers to in turn |
+| defines a view, a function, a rule or a policy, or a trigger calling a function | names the view, or the table the trigger, rule or policy is on; everything such code names is then reached as well |
+| creates, drops or renames a table | asks which tables there are (`pg_tables`, `information_schema.tables`) |
+| cannot be followed: dynamic SQL in a block, a call, a statement of no known kind, a file that is not SQL | all of them |
+
+Rows hang together only where there are rows. A table holds rows once the migrations have run
+when one of them puts rows into it (`INSERT`, `COPY`, `MERGE`, `CREATE TABLE … AS`), or into a
+table whose triggers and rules work with it. Any other table holds only what a test puts
+there, and that test names it. Where a migration may put rows somewhere unseen (a query at the
+top of a script, a block that calls code or puts together an `INSERT`), every table counts as
+holding rows.
+
+Only adding to a table is adding a column that binds nothing (no key, no reference, no
+check), an index, a comment or a right: nothing that was there relied on it, so it counts for
+the SQL that names the table and for no other.
+
+A test's SQL counts for every migration when:
+
+- it asks the database what it holds: a catalog of PostgreSQL or SQLite, the information
+  schema (but for which tables there are), JDBC metadata that answers in rows, `SHOW`,
+  `DESCRIBE`, `PRAGMA`;
+- it reads a migration tool's own table (`flyway_schema_history`, `databasechangelog`);
+- no statement was seen in its JVM at all, or the JVM loaded a way to a database that does
+  not go through JDBC (R2DBC, the Vert.x SQL client).
+
+What tells of the server and its sessions (`pg_stat_activity`, `pg_locks`, `pg_database`) is
+no such question. A catalog's name inside quoted text is not one either: there it is a value.
+
+Left out of a test's names:
+
+- what a migration tool sends (Flyway, Liquibase): it is the migrations;
+- what a driver sends by itself;
+- a `TRUNCATE … CASCADE`, which leaves its tables empty however they are made.
+
+Two things are checked once and not per test. Whether the migrations still apply shows
+wherever one test has them applied. Whether a library can work with the database shows
+wherever it asks about it by itself, with no code of the project among its callers (a class
+loaded from under the project's directory, its own archives included): an ORM comparing its
+classes with the tables when the application starts. All test classes one of
+the two happened for, in their own code or in the start of an application they used, share
+that: after a change to any migration one of them is run, with `migrations-apply` as its
+reason.
+
+A `container` test is watched for its SQL alone; its code is followed through the bytecode as
+before. Where it names the directory of migrations for a migration tool
+(`filesystem:src/main/resources/db/migration`, `classpath:db/migration`) and the tool is seen
+running, the directory counts through the names; where the tool is not seen, as a whole.
+
+Taken for granted:
+
+- A statement is affected by a migration only through the objects it names and those hanging
+  together with them as in the table. A trigger fired by truncating is not followed.
+- The database a test works with holds the rows the migrations put there and the rows the
+  test puts there itself. Rows left by something else (another test class, a database kept
+  between runs) are not followed.
+- The names are whole words of the statement, case ignored. An object the SQL names only in
+  pieces it puts together inside the database (`'us' || 'ers'`) is not seen.
+- A table changed only through its key being changed in a table it refers to
+  (`ON UPDATE CASCADE`) counts as changed by SQL that changes the table referred to: any
+  `UPDATE` counts as possibly changing the key.
+- What a library reads of the catalog by itself decides whether it works with the database,
+  and nothing a test could tell apart beyond that.
+- Code of the project is told from a library's by where its class was loaded from: a
+  directory for the project, an archive for a library.
+
+An application that reads the migration tool's table when it starts (to stamp a cache with
+the latest version, say) makes every test using that start depend on every migration: the
+answer changes with each of them.
 
 ## Full-context tests
 
@@ -65,8 +177,9 @@ request sent into the application ends up running, so these tests are watched, m
 
 When a full-context class is stale, the test task runs with a small Java agent (`src/jvm/watch`,
 compiled by the project's own Gradle into `build/rts-watch`; nothing compiled is shipped). The
-agent makes every method of the module's main classes report its entry. Two listeners cut the
-life of each test JVM into windows:
+agent makes every method of the module's main classes report its entry, whether the task
+loads them from the class directories or from an archive the build made of them. Two
+listeners cut the life of each test JVM into windows:
 
 - one window per top-level test class (a JUnit Platform listener), and
 - one window per start of an application context (a Spring listener that brings the start
@@ -76,7 +189,9 @@ A test class thus gets the methods it ran itself, and the starts of the applicat
 Several classes usually share one start; it is stored once, under the hash of what it ran and
 of how its context is set up (its profiles, the names of its property sources and the
 properties a test gave it inline), so that two applications set up differently are not taken
-for one because they run the same methods to start.
+for one because they run the same methods to start. A full-context class for which no
+method of the project was seen running, in its own window or in a start, is not remembered:
+the watching did not reach the project's classes.
 
 A framework can turn a call down before the method is entered: a request is refused by a check
 on who asks, or does not fit what the method takes; a proxy answers from a cache. The test
@@ -93,7 +208,8 @@ its tests run again every time.
 
 Other test classes can run in the same JVM and need not be watched. Needs JUnit 5 and classes
 run one after another within a JVM; a class the listeners cannot tell apart is simply run again
-every time. `record` and `seed` never remember a full-context test; only `run` watches it.
+every time. `record` and `seed` never remember a watched test (`boot`, or `container` for its
+SQL); only `run` watches.
 
 ### What a full-context class depends on
 
@@ -113,8 +229,12 @@ Derived, for what acts without being run by the test:
 | `reach` | the test's own side: test and fixture classes it can reach |
 | `declared` | how the main classes its own code names are declared (a class literal, a mocked type) |
 | `wiring` | what acts on every test by itself (below) |
-| `app-resources` | files the application finds by convention, and the settings no class can be seen asking for |
-| `migrations`, `build`, the resource components | as for other kinds |
+| `app-resources` | files the application finds by convention, other than the settings files taken apart by key |
+| `build`, the resource components | as for other kinds |
+
+`migrations` is observed too: see [Migrations](#migrations). So is `settings`: the settings no
+class can be seen asking for, from the files the test's applications read (see
+[Settings by key](#settings-by-key)).
 
 So the body of a method, a field, a request mapping, an access rule, a query, a signature: each
 counts for the tests that ran that code or were turned down in front of it, and for no other.
@@ -158,7 +278,8 @@ by key (a file using YAML anchors, aliases, merge keys or tags is not, and count
 key belongs to the classes that are handed it: by `@Value("${key}")` or by a
 `@ConfigurationProperties` prefix. It then counts where such a class is used: in `classes` for
 the tests that run code of the class or of a class above it, in `start-code` when the start read
-it, in `start-check` always. A key counts for every full-context test (`app-resources`) when:
+it, in `start-check` always. A key counts for every full-context test reading its file
+(`settings`) when:
 
 - no class is handed it, or it starts with one of the framework's own words (`spring`,
   `server`, `management`, `logging`, `debug`, `trace`, `info`);
@@ -167,6 +288,31 @@ it, in `start-check` always. A key counts for every full-context test (`app-reso
   any class on the test side;
 - another setting's value refers to it, or its name appears in another file the application
   finds by convention (a logging configuration).
+
+A file for one profile (`application-local.yml`) is read where that profile is on. Each start
+tells which profiles are on in it, so the settings of such a file that count for every test
+count for the tests whose applications had the profile on, and for no test when it is on in
+none of them. A file something reads by its name (a string in a class, a value in another
+settings file) counts everywhere. The keys handed to a class are not told apart this way: they
+count where the class is used, whatever file they are in.
+
+### What stays with every full-context test
+
+Some things act on a started application as a whole, and no run shows which tests they
+reached:
+
+- `wiring` (see [What a framework picks up](#what-a-framework-picks-up)): how a
+  configuration class, an advice, an aspect, a class a library finds by its type or a class
+  with an annotation rts does not know is declared, and the declaration of a method a
+  framework calls by itself for something that is not the project's (a bean of a library's
+  type, a handler for a library's exception, a scheduled method);
+- a setting no class is handed, or one of the framework's own (`spring.…`, `server.…`), for
+  the tests whose applications read its file;
+- a file the application finds by convention that is not a settings file (a logging
+  configuration, a `META-INF` entry).
+
+The code of such classes and methods is another matter: it counts for the tests that ran it,
+like any other.
 
 ### What the watching takes for granted
 
@@ -195,7 +341,8 @@ Limits:
 - Dependencies invisible to bytecode are covered only by the coarse rules above: a resource whose
   name is computed at run time counts as ambient, and a class loaded by a computed name is missed
   unless the test is `boot`.
-- Classes of other modules of the same build are not tracked.
+- Classes of other modules of the same build count as a whole, through the test class path.
 - A `slice` test that runs database migrations (`@DataJpaTest`) is not tied to them.
-- Environment variables, the JDK and anything outside the repository are not part of a key.
+- Environment variables the build does not set, and anything outside the repository that is
+  not on the test class path, are not part of a key.
 - Granularity is the top-level test class; one stale method re-runs its class.

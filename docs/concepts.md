@@ -111,9 +111,10 @@ Two rules keep that to one unit, and keep it honest:
 
 - Shared inputs get a new id when their content changes, and only the units that ran again
   carry the new one. When a unit whose own code (its derived components) is unchanged runs
-  again and shares one id where it shared one before, the new id joins the **line** of the old
-  one: the same thing, as found at different times. One unit checks for a whole line, and a
-  passing unit vouches for every id on the lines of what it shared.
+  again and, of what it shares, one id is gone and one is new, the new id joins the **line** of
+  the old one: the same thing, as found at different times. What it shares under the same id as
+  before stays apart from that. One unit checks for a whole line, and a passing unit vouches
+  for every id on the lines of what it shared.
 - A stale unit does the checking for what it shared only when its own code is unchanged. One
   whose own code changed may set up something else than it did, so another user is selected
   beside it.

@@ -55,6 +55,9 @@ public final class SpringWindows implements TestExecutionListener, Ordered {
                 application = context.getApplicationContext();
                 Recorder.relabel("start " + id(application));
                 Recorder.note("k " + id(application) + " " + setUp(application));
+                for (String profile : profiles(application.getEnvironment())) {
+                    Recorder.note("p " + id(application) + " " + profile);
+                }
             } finally {
                 Recorder.cut(before);
             }
@@ -92,6 +95,12 @@ public final class SpringWindows implements TestExecutionListener, Ordered {
             }
         }
         return Integer.toHexString(text.toString().hashCode());
+    }
+
+    /** The profiles that are on: the ones switched on, or with none of those the default ones. */
+    private static String[] profiles(Environment environment) {
+        String[] on = environment.getActiveProfiles();
+        return on.length > 0 ? on : environment.getDefaultProfiles();
     }
 
     private static String id(ApplicationContext application) {

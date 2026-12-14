@@ -77,14 +77,137 @@ gradle.projectsEvaluated {
 }
 "#;
 
+/// Writes down what the build gives one test task besides the module's own classes and
+/// resources, which are read directly: the libraries on its class path, the classes of other
+/// modules, how its JVMs are started, what it includes. A change to a build file matters to a
+/// test only through these, or through what the compilers and the resource copying produce.
+///
+/// What the task is told is read while Gradle configures the build, the files on its class
+/// path when `rtsTaskInputs` runs, so that what they depend on is built first. Paths are
+/// written from the root, the Gradle home or the user's home, so that the lines are the same
+/// in every worktree. A file of the Gradle cache has its checksum in its path; any other file
+/// outside the repository goes by its size and time.
+///
+/// A resource the build rewrites on its way to the class path (a version stamped into a file)
+/// shows as the lines the copy has and the source has not.
+///
+/// `@INPUTS@` stands for the Gradle property below, `@TOLD@` for the file's place under `build`.
+const INPUTS_SCRIPT: &str = r#"
+gradle.projectsEvaluated {
+    def path = gradle.rootProject.providers.gradleProperty('@INPUTS@').orNull
+    if (path == null) return
+    def project = gradle.rootProject.findProject(path.substring(0, path.lastIndexOf(':')) ?: ':')
+    if (project == null) return
+    def name = path.substring(path.lastIndexOf(':') + 1)
+    def test = project.tasks.withType(Test).findByName(name)
+    def out = project.layout.buildDirectory.file('@TOLD@'.replace('NAME', name))
+    def module = project.projectDir.path
+    def root = project.rootDir.path
+    def places = [[root, '<root>'], [gradle.gradleUserHomeDir.path, '<gradle>'], [System.getProperty('user.home'), '<home>']]
+    def classpath = test == null ? project.files() : test.classpath
+    def told = project.provider {
+        def lines = []
+        if (test == null) return lines
+        lines << 'gradle ' + gradle.gradleVersion
+        def launcher = test.javaLauncher.orNull
+        lines << 'java ' + (launcher == null ? '' : launcher.metadata.javaRuntimeVersion + ' ' + launcher.metadata.vendor)
+        test.allJvmArgs.each { lines << 'jvm ' + it }
+        def inherited = new ProcessBuilder().environment()
+        test.environment.findAll { k, v -> inherited[k] != String.valueOf(v) }.sort().each { k, v -> lines << 'env ' + k + '=' + v }
+        lines << 'dir ' + test.workingDir.path
+        lines << 'fork ' + test.forkEvery
+        test.includes.sort().each { lines << 'include ' + it }
+        test.excludes.sort().each { lines << 'exclude ' + it }
+        test.filter.includePatterns.sort().each { lines << 'filter+ ' + it }
+        test.filter.excludePatterns.sort().each { lines << 'filter- ' + it }
+        def options = test.options
+        lines << 'framework ' + options.class.name
+        ['includeTags', 'excludeTags', 'includeEngines', 'excludeEngines', 'includeGroups', 'excludeGroups', 'includeCategories', 'excludeCategories'].each { property ->
+            if (options.hasProperty(property)) options[property].sort().each { lines << property + ' ' + it }
+        }
+        test.testClassesDirs.files.each { lines << 'classes ' + it.path }
+        lines
+    }
+    project.tasks.register('rtsTaskInputs') {
+        inputs.files(classpath)
+        outputs.upToDateWhen { false }
+        doLast {
+            def digest = { List<File> files, File base ->
+                def sum = java.security.MessageDigest.getInstance('SHA-256')
+                files.sort { it.path }.each { file ->
+                    sum.update((base == null ? file.name : file.path.substring(base.path.length())).getBytes('UTF-8'))
+                    sum.update(file.bytes)
+                }
+                sum.digest().encodeHex().toString().substring(0, 32)
+            }
+            def under = { String at, String dir -> at == dir || at.startsWith(dir + File.separator) }
+            def lines = new ArrayList(told.get())
+            if (lines.empty) {
+                out.get().asFile.delete()
+                return
+            }
+            classpath.files.each { File entry ->
+                def at = entry.path
+                if (under(at, module)) {
+                    def within = at.substring(module.length())
+                    lines << 'own ' + within
+                    if (!entry.directory || !(within ==~ /.build.(resources|processedResources)..*/)) return
+                    entry.eachFileRecurse(groovy.io.FileType.FILES) { File copy ->
+                        def rel = copy.path.substring(at.length() + 1)
+                        def sources = (new File(module, 'src').listFiles() ?: []).collect { new File(it, 'resources' + File.separator + rel) }.findAll { it.file }
+                        if (sources.empty || sources.any { Arrays.equals(it.bytes, copy.bytes) }) return
+                        def known = sources.collectMany { it.readLines('UTF-8') } as Set
+                        def added = copy.readLines('UTF-8').findAll { !known.contains(it) }
+                        lines << 'rewritten ' + within + File.separator + rel + ' ' + added.join('\n').digest('SHA-256').substring(0, 32)
+                    }
+                } else if (under(at, root)) {
+                    def files = []
+                    if (entry.directory) entry.eachFileRecurse(groovy.io.FileType.FILES) { files << it } else if (entry.file) files << entry
+                    lines << 'near ' + at + ' ' + digest(files, entry.directory ? entry : null)
+                } else {
+                    def fixed = at.contains('/caches/modules-') || at.contains('/caches/transforms-') || at.contains('/caches/jars-')
+                    lines << 'far ' + at + ' ' + entry.length() + (fixed ? '' : ' ' + entry.lastModified())
+                }
+            }
+            def text = lines.collect { line -> places.inject(line) { now, place -> now.replace(place[0], place[1]) } }.join('\n') + '\n'
+            out.get().asFile.parentFile.mkdirs()
+            out.get().asFile.setText(text, 'UTF-8')
+        }
+    }
+}
+"#;
+
 /// Environment variable naming the file of test-filter patterns.
 const INCLUDE_ENV: &str = "RTS_INCLUDE";
 /// Gradle property naming the one task the patterns apply to.
 const TASK_PROPERTY: &str = "rts.task";
 /// Gradle property that is set when the run is watched.
 const WATCH_PROPERTY: &str = "rts.watch";
+/// Gradle property naming the task whose inputs `rtsTaskInputs` writes down.
+const INPUTS_PROPERTY: &str = "rts.inputs";
+/// Where that file goes under a module's `build`, `NAME` standing for the task's name.
+pub const TOLD: &str = "rts/inputs-NAME.txt";
 /// The bytecode library the agent rewrites classes with.
 const LIBRARY: &str = "org.ow2.asm:asm:9.11.1";
+
+fn inputs_script() -> String {
+    INPUTS_SCRIPT
+        .replace("@INPUTS@", INPUTS_PROPERTY)
+        .replace("@TOLD@", TOLD)
+}
+
+/// The arguments that compile a project's tests and write down what `task` is given.
+fn prepare_args(task: &str, project: &str, target: Option<&str>, init: &Path) -> Vec<String> {
+    vec![
+        "-I".to_string(),
+        init.to_string_lossy().into_owned(),
+        compile_task(project, target),
+        format!("{project}:rtsTaskInputs"),
+        format!("-P{INPUTS_PROPERTY}={task}"),
+        "--console=plain".to_string(),
+        "-q".to_string(),
+    ]
+}
 
 fn init_script() -> String {
     INIT_SCRIPT
@@ -119,13 +242,13 @@ pub struct Gradle<'a> {
 
 impl Gradle<'_> {
     /// Compiles the main and test classes of the task's project, for one Kotlin Multiplatform
-    /// target if given. Returns Gradle's exit code.
-    pub fn compile(&self, task: &str, target: Option<&str>) -> Result<i32> {
+    /// target if given, and writes down what the build gives the task (see `INPUTS_SCRIPT`).
+    /// Returns Gradle's exit code.
+    pub fn compile(&self, task: &str, target: Option<&str>, scratch: &Scratch) -> Result<i32> {
         let (project, _) = split_task(task)?;
-        self.invoke(
-            &[&compile_task(project, target), "--console=plain", "-q"],
-            None,
-        )
+        let init = scratch.write("inputs.gradle", &inputs_script())?;
+        let args = prepare_args(task, project, target, &init);
+        self.invoke(&args.iter().map(String::as_str).collect::<Vec<_>>(), None)
     }
 
     /// Runs the task with only the tests matching `filter` (one pattern per line), watched if
@@ -232,6 +355,27 @@ mod tests {
                 .iter()
                 .any(|a| a.contains("include"))
         );
+    }
+
+    #[test]
+    fn preparing_also_writes_down_what_the_task_is_given() {
+        let script = inputs_script();
+        let args = prepare_args(
+            ":app:smokeTest",
+            ":app",
+            None,
+            Path::new("/t/inputs.gradle"),
+        );
+
+        assert!(script.contains(&format!("gradleProperty('{INPUTS_PROPERTY}')")));
+        assert!(args.contains(&format!("-P{INPUTS_PROPERTY}=:app:smokeTest")));
+        assert!(args.contains(&":app:testClasses".to_string()));
+        assert!(args.contains(&":app:rtsTaskInputs".to_string()));
+        assert!(script.contains("rts/inputs-NAME.txt"));
+        assert!(!script.contains('@'));
+        // Reading the environment as a whole while Gradle configures the build would make
+        // every changed variable a reason to configure it again.
+        assert!(!script.contains("System.getenv"));
     }
 
     #[test]

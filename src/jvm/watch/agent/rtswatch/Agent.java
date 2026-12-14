@@ -18,20 +18,25 @@ import java.util.function.ToIntFunction;
 /**
  * Makes every method of the project's own classes report its entry to {@link Recorder}.
  *
- * The argument is a file of lines: {@code out=<directory for the windows>} and one
- * {@code dir=<class directory>} for each directory whose classes are watched.
+ * The argument is a file of lines: {@code out=<directory for the windows>}, one
+ * {@code dir=<class directory>} for each directory whose classes are watched, and
+ * {@code root=<directory>} for where the project is.
  */
 public final class Agent {
     private Agent() {}
 
     public static void premain(String options, Instrumentation instrumentation) throws Exception {
         List<File> dirs = new ArrayList<>();
+        File root = null;
         String out = null;
         for (String line : Files.readAllLines(Paths.get(options), StandardCharsets.UTF_8)) {
             if (line.startsWith("out=")) {
                 out = line.substring(4);
             } else if (line.startsWith("dir=")) {
                 dirs.add(new File(line.substring(4)));
+            } else if (line.startsWith("root=")) {
+                root = new File(line.substring(5));
+                Recorder.project(root);
             }
         }
         String jvm = ManagementFactory.getRuntimeMXBean().getName().replaceAll("[^0-9A-Za-z]", "_");
@@ -42,8 +47,8 @@ public final class Agent {
                 (ClassFileTransformer)
                         new Isolated()
                                 .loadClass("rtswatch.impl.Entries")
-                                .getConstructor(List.class, ToIntFunction.class, Consumer.class)
-                                .newInstance(dirs, register, note));
+                                .getConstructor(List.class, File.class, ToIntFunction.class, Consumer.class)
+                                .newInstance(dirs, root, register, note));
     }
 
     /**

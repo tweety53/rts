@@ -13,13 +13,17 @@ use serde_json::{Value, json};
 use super::classfile::{self, ClassFile, is_word};
 use super::members::{self, Members, Method};
 use super::settings;
+use super::sql;
 use super::windows::{self, Used};
 use crate::hash::{self, Digest, Hashes, walk};
 use crate::stack::{Analysis, Components};
 
 /// Part of every key. Bump the number when the rules below change, so results recorded under
 /// the old rules stop matching.
-const ID: &str = "jvm-4";
+const ID: &str = "jvm-5";
+
+/// The kind of test that is watched for the SQL it sends and for nothing else.
+pub const SQL_WATCHED: &str = "container";
 
 /// Database migrations, relative to a resources directory (the Flyway default).
 const MIGRATIONS: &str = "db/migration";
@@ -154,14 +158,15 @@ const FRAMEWORK_SETTINGS: [&str; 7] = [
 /// size.
 const SEARCHED_BYTES: u64 = 256 * 1024;
 
-const BUILD_FILES: [&str; 7] = [
+/// Where a build is written down, from the root: the usual files, and every script and version
+/// catalog kept under `gradle`.
+const BUILD_FILES: [&str; 6] = [
     "build.gradle.kts",
     "build.gradle",
     "settings.gradle.kts",
     "settings.gradle",
     "gradle.properties",
-    "gradle/libs.versions.toml",
-    "gradle/wrapper/gradle-wrapper.properties",
+    "gradle",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -205,6 +210,9 @@ pub struct Layout {
     pub module: PathBuf,
     /// The Kotlin Multiplatform target whose tests run on a JVM, e.g. `desktop`.
     pub target: Option<String>,
+    /// The name of the test task, when one is known: what the build gives it is then read
+    /// from what `Gradle::compile` had written down.
+    pub task: Option<String>,
 }
 
 impl Layout {
@@ -224,6 +232,76 @@ impl Layout {
             root,
             module,
             target: target.map(str::to_string),
+            task: None,
+        })
+    }
+
+    /// The same module, seen as the test task `name` sees it.
+    pub fn for_task(mut self, name: &str) -> Layout {
+        self.task = Some(name.to_string());
+        self
+    }
+
+    /// The file Gradle writes what it gives the task into, and the file that says which build
+    /// files it was written from.
+    pub fn told(&self) -> Option<(PathBuf, PathBuf)> {
+        let task = self.task.as_ref()?;
+        let told = self
+            .module
+            .join("build")
+            .join(super::gradle::TOLD.replace("NAME", task));
+        let from = told.with_extension("from");
+        Some((told, from))
+    }
+
+    /// A hash of the files the build is written in.
+    pub fn build_files(&self, hashes: &Hashes) -> Result<String> {
+        let mut build = Digest::new();
+        let mut files: Vec<PathBuf> = BUILD_FILES.iter().map(|f| self.root.join(f)).collect();
+        if self.module != self.root {
+            files.extend(["build.gradle.kts", "build.gradle"].map(|f| self.module.join(f)));
+        }
+        files.push(self.root.join("buildSrc"));
+        for path in &files {
+            let hash = if path.exists() {
+                hashes.path(path)?
+            } else {
+                "-".to_string()
+            };
+            build.field(&self.rel(path)).field(&hash);
+        }
+        Ok(build.finish())
+    }
+
+    /// What the build gives the task, as Gradle wrote it down from the build files as they are
+    /// now. `None` when it did not: no task is known, the build was not prepared since a build
+    /// file changed, or the task is not one Gradle could describe.
+    fn told_by_the_build(&self, build_files: &str) -> Option<Told> {
+        let (told, from) = self.told()?;
+        if fs::read_to_string(from).ok()?.trim() != build_files {
+            return None;
+        }
+        let text = fs::read_to_string(told).ok()?;
+        if !text.starts_with("gradle ") {
+            return None;
+        }
+        // The test names a task picks are told apart per test class: a task that lists its
+        // classes one by one gets a new line with every new class.
+        let mut rest = Digest::new();
+        let (mut picked, mut dropped) = (Vec::new(), Vec::new());
+        for line in text.lines() {
+            if let Some(pattern) = line.strip_prefix("filter+ ") {
+                picked.push(pattern.to_string());
+            } else if let Some(pattern) = line.strip_prefix("filter- ") {
+                dropped.push(pattern.to_string());
+            } else {
+                rest.field(line);
+            }
+        }
+        Some(Told {
+            rest: rest.finish(),
+            picked,
+            dropped,
         })
     }
 
@@ -320,6 +398,46 @@ impl Layout {
     }
 }
 
+/// What Gradle wrote down of what the build gives the test task.
+struct Told {
+    /// A hash of everything but the names below.
+    rest: String,
+    /// The test-name patterns the task picks its tests by, and those it leaves out.
+    picked: Vec<String>,
+    dropped: Vec<String>,
+}
+
+impl Told {
+    /// What of the task's patterns decides about one test class (a dotted name): whether it
+    /// picks by name at all, and every pattern that can match the class or a test in it.
+    fn selection(&self, unit: &str) -> String {
+        let simple = unit.rsplit('.').next().unwrap_or(unit);
+        let matches = |pattern: &String| {
+            let of = |name: &str| {
+                pattern
+                    .strip_prefix(name)
+                    .is_some_and(|more| more.is_empty() || more.starts_with(['.', '$']))
+            };
+            // A pattern that starts with a capital names a class whatever its package.
+            pattern.contains('*')
+                || of(unit)
+                || pattern.starts_with(char::is_uppercase) && of(simple)
+        };
+        let mut selection = Digest::new();
+        selection.field(if self.picked.is_empty() {
+            "all"
+        } else {
+            "picked"
+        });
+        for (sign, patterns) in [("+", &self.picked), ("-", &self.dropped)] {
+            for pattern in patterns.iter().filter(|p| matches(p)) {
+                selection.field(sign).field(pattern);
+            }
+        }
+        selection.finish()
+    }
+}
+
 struct Class {
     name: String,
     set: SourceSet,
@@ -338,6 +456,9 @@ struct Class {
     resource_words: BTreeSet<String>,
     /// Existing files and directories the class names in a string.
     literal_paths: BTreeSet<PathBuf>,
+    /// Directories of migrations it names the way a migration tool is told where to look
+    /// (`filesystem:src/main/resources/db/migration`).
+    migration_locations: BTreeSet<PathBuf>,
     /// The members of a main class one by one, unless its file could not be read that far.
     members: Option<Members>,
 }
@@ -394,6 +515,7 @@ pub struct Model {
     /// Top-level classes of the test source set as dotted names (`com.acme.FooTest`), sorted.
     units: Vec<String>,
     build: String,
+    told: Option<Told>,
     all_main: String,
     spring_structure: String,
     wiring: String,
@@ -407,12 +529,17 @@ pub struct Model {
     makers: HashSet<String>,
     maker_names: HashSet<String>,
     migrations: String,
+    /// The migrations, read for what each changes.
+    migration_files: sql::Migrations,
     ambient_resources: String,
     application_resources: String,
     /// The two above for a test that starts the whole application: without the settings that
     /// are told apart by key.
     ambient_started: String,
     application_rest: String,
+    /// The settings that count for every test of a started application, file by file: the
+    /// profile the file is for (if it is for one), its label, and those settings.
+    settings_for_all: Vec<(Option<String>, String, String)>,
     /// Class -> the settings it, or a class below it, asks for by key, as they are set.
     settings: HashMap<u32, String>,
     all_resources: String,
@@ -500,6 +627,7 @@ impl Model {
             edges.remove(&(i as u32));
             let mut resource_words = BTreeSet::new();
             let mut literal_paths = BTreeSet::new();
+            let mut migration_locations = BTreeSet::new();
             for s in &file.strings {
                 if s.chars().count() < 400 {
                     for word in s.split(|c: char| !(is_word(c) || c == '.' || c == '-')) {
@@ -508,7 +636,12 @@ impl Model {
                         }
                     }
                 }
-                literal_paths.extend(resolver.resolve(s));
+                match resolver.migration_location(s) {
+                    Some(location) => {
+                        migration_locations.insert(location);
+                    }
+                    None => literal_paths.extend(resolver.resolve(s)),
+                }
             }
             classes.push(Class {
                 name,
@@ -533,6 +666,7 @@ impl Model {
                 inside_a_method: file.inside_a_method,
                 resource_words,
                 literal_paths,
+                migration_locations,
                 members,
             });
         }
@@ -554,15 +688,26 @@ impl Model {
             })
             .map(PathBuf::as_path)
             .collect();
+        let mut migration_files = Vec::new();
+        for r in resources.iter().filter(|r| r.migration) {
+            let text = if r.name.to_ascii_lowercase().ends_with(".sql") {
+                let text =
+                    fs::read(&r.path).with_context(|| format!("reading {}", r.path.display()))?;
+                Some(String::from_utf8_lossy(&text).into_owned())
+            } else {
+                None
+            };
+            migration_files.push((r.label.clone(), r.hash.clone(), text));
+        }
+        let migration_files = sql::Migrations::read(migration_files);
         let mut named_resources: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        let (mut ambient, mut migrations, mut all_resources, mut application_resources) =
-            (Digest::new(), Digest::new(), Digest::new(), Digest::new());
+        let (mut ambient, mut all_resources, mut application_resources) =
+            (Digest::new(), Digest::new(), Digest::new());
         // The same two for a test that starts the whole application, where the settings files
         // that can be taken apart count key by key.
         let (mut ambient_started, mut application_rest) = (Digest::new(), Digest::new());
         for (i, r) in resources.iter().enumerate() {
             if r.migration {
-                migrations.field(&r.label).field(&r.hash);
                 continue;
             }
             let apart = settings_files.entries.contains_key(&i);
@@ -585,23 +730,34 @@ impl Model {
                 }
             }
         }
-        let settings = settings_files.by_class(&resources, &classes, &asks, &mut application_rest);
+        let mut settings_rest = Vec::new();
+        let settings = settings_files.by_class(&resources, &classes, &asks, &mut settings_rest);
+        // A file for one profile is read where that profile is on, unless something reads it
+        // by its name.
+        let read_by_name = |name: &str| {
+            named.contains(name)
+                || settings_files
+                    .entries
+                    .values()
+                    .flatten()
+                    .any(|entry| entry.value.contains(name))
+        };
+        let settings_for_all = settings_rest
+            .into_iter()
+            .map(|(resource, hash)| {
+                let r = &resources[resource];
+                let profile = settings::profile(&r.name)
+                    .filter(|_| !read_by_name(&r.name))
+                    .map(str::to_string);
+                (profile, r.label.clone(), hash)
+            })
+            .collect();
 
-        let mut build = Digest::new();
-        let mut build_files: Vec<PathBuf> =
-            BUILD_FILES.iter().map(|f| layout.root.join(f)).collect();
-        if layout.module != layout.root {
-            build_files.extend(["build.gradle.kts", "build.gradle"].map(|f| layout.module.join(f)));
-        }
-        build_files.push(layout.root.join("buildSrc"));
-        for path in &build_files {
-            let hash = if path.exists() {
-                hashes.path(path)?
-            } else {
-                "-".to_string()
-            };
-            build.field(&layout.rel(path)).field(&hash);
-        }
+        // A build file matters to a test through what the build gives the test task. Where
+        // Gradle wrote that down from these very build files, it stands for them.
+        let build_files = layout.build_files(&hashes)?;
+        let told = layout.told_by_the_build(&build_files);
+        let build = told.as_ref().map_or(build_files, |told| told.rest.clone());
 
         let mut sources = Digest::new();
         for dir in layout.source_dirs()? {
@@ -743,7 +899,8 @@ impl Model {
         }
 
         Ok(Model {
-            build: build.finish(),
+            build,
+            told,
             all_main: all_main.finish(),
             spring_structure: spring_structure.finish(),
             wiring: wiring.finish(),
@@ -754,11 +911,13 @@ impl Model {
                 .into_iter()
                 .map(|(class, digest)| (class, digest.finish()))
                 .collect(),
-            migrations: migrations.finish(),
+            migrations: migration_files.whole(),
+            migration_files,
             ambient_resources: ambient.finish(),
             application_resources: application_resources.finish(),
             ambient_started: ambient_started.finish(),
             application_rest: application_rest.finish(),
+            settings_for_all,
             settings,
             all_resources: all_resources.finish(),
             sources: sources.finish(),
@@ -849,6 +1008,7 @@ impl Model {
         let own = self.reach(test);
         let mut parts = Components::new();
         parts.insert("build", self.build.clone());
+        self.selection_part(test, &mut parts);
         parts.insert("reach", self.classes_hash(own.iter()));
 
         let mut reach = (*own).clone();
@@ -862,14 +1022,13 @@ impl Model {
         }
 
         if kind != Kind::Pure || self.reads_files(test) {
-            self.resource_parts(&reach, &mut parts)?;
+            // A place a migration tool is told to look counts through the migrations, where
+            // the test's SQL is watched (see `observed`).
+            self.resource_parts(&reach, kind != Kind::Container, &mut parts)?;
         }
 
         if reach.iter().any(|i| self.classes[i as usize].unbounded) {
             parts.insert("unbounded", self.everything());
-        }
-        if kind == Kind::Container {
-            parts.insert("migrations", self.migrations.clone());
         }
         // Component scanning can pick up a class that appears or changes its annotations, and
         // the framework reads its settings files whoever else names them.
@@ -902,6 +1061,7 @@ impl Model {
         }
         let mut parts = Components::new();
         parts.insert("build", self.build.clone());
+        self.selection_part(test, &mut parts);
         parts.insert("reach", self.classes_hash(side.iter()));
         // Test code can rely on how a class is declared without running any of it: a class
         // literal in an annotation, a type it mocks.
@@ -911,7 +1071,7 @@ impl Model {
             declared.field(&c.name).field(c.outline());
         }
         parts.insert("declared", declared.finish());
-        self.resource_parts(&side, &mut parts)?;
+        self.resource_parts(&side, false, &mut parts)?;
         // A setting counts where the class asking for it is used (see `observed`); the rest of
         // the settings files, and every other file the application finds itself, count here.
         parts.insert("ambient-resources", self.ambient_started.clone());
@@ -919,19 +1079,80 @@ impl Model {
         if side.iter().any(|i| self.classes[i as usize].unbounded) {
             parts.insert("unbounded", self.everything());
         }
-        parts.insert("migrations", self.migrations.clone());
         parts.insert("wiring", self.wiring.clone());
         Ok(parts)
     }
 
+    /// The migrations that can matter to a test, from the names in the SQL it and the starts
+    /// it used sent. Where the test names a place for a migration tool to look and no tool was
+    /// seen at work for it, nothing says how the place is used: every migration counts.
+    fn migrations_for(&self, test: &str, inputs: &[String], shared: &[&[String]]) -> String {
+        let applied = shared
+            .iter()
+            .any(|inputs| matches!(inputs, [only] if only == windows::MIGRATED_INPUT));
+        let names_a_place = || {
+            self.reach(test)
+                .iter()
+                .any(|i| !self.classes[i as usize].migration_locations.is_empty())
+        };
+        if !applied && names_a_place() {
+            return self.migrations.clone();
+        }
+        let sent = inputs
+            .iter()
+            .chain(shared.iter().flat_map(|inputs| inputs.iter()));
+        self.migration_files
+            .touching(sent.flat_map(|input| sql::named(input)))
+    }
+
+    /// The settings that count for every test of a started application, from the files its
+    /// starts read: a file for one profile counts where that profile is on.
+    fn settings_for(&self, shared: &[&[String]]) -> String {
+        let on: HashSet<&str> = shared
+            .iter()
+            .flat_map(|inputs| inputs.iter())
+            .filter_map(|input| input.strip_prefix(windows::PROFILE))
+            .collect();
+        let mut all = Digest::new();
+        for (profile, label, settings) in &self.settings_for_all {
+            // Every start tells of a profile; where none did, which are on is not known.
+            let read = profile
+                .as_deref()
+                .is_none_or(|profile| on.is_empty() || on.contains(profile));
+            if read {
+                all.field(label).field(settings);
+            }
+        }
+        all.finish()
+    }
+
+    /// Which of the task's test-name patterns can pick the class, or leave it or one of its
+    /// tests out.
+    fn selection_part(&self, test: &str, parts: &mut Components) {
+        if let Some(told) = &self.told {
+            parts.insert("selection", told.selection(&test.replace('/', ".")));
+        }
+    }
+
     /// The resource files the classes of `reach` can read.
-    fn resource_parts(&self, reach: &BitSet, parts: &mut Components) -> Result<()> {
+    ///
+    /// `with_locations` takes the directories of migrations named as a place for a migration
+    /// tool as files like any other, for a test whose SQL nobody watches.
+    fn resource_parts(
+        &self,
+        reach: &BitSet,
+        with_locations: bool,
+        parts: &mut Components,
+    ) -> Result<()> {
         let mut words: BTreeSet<&str> = BTreeSet::new();
         let mut paths: BTreeSet<&Path> = BTreeSet::new();
         for i in reach.iter() {
             let c = &self.classes[i as usize];
             words.extend(c.resource_words.iter().map(String::as_str));
             paths.extend(c.literal_paths.iter().map(PathBuf::as_path));
+            if with_locations {
+                paths.extend(c.migration_locations.iter().map(PathBuf::as_path));
+            }
         }
         parts.insert("ambient-resources", self.ambient_resources.clone());
         let mut named = Digest::new();
@@ -1140,9 +1361,10 @@ impl Analysis for Model {
     }
 
     /// A full-context test is watched: no bytecode says which of the application's code a
-    /// request sent into it ends up running.
+    /// request sent into it ends up running. A test with a container of its own is watched for
+    /// the SQL it sends, which says which migrations can matter to it.
     fn observes(&self, unit: &str) -> bool {
-        self.kind_of(&internal(unit)) == Kind::Boot
+        matches!(self.kind_of(&internal(unit)), Kind::Boot | Kind::Container)
     }
 
     /// What the unit was seen running, as it is now. `inputs` are the methods it ran itself;
@@ -1157,11 +1379,23 @@ impl Analysis for Model {
     /// - `start-code`: the code the application's start ran besides constructing objects, the
     ///   constructors that act on another object of the project, and the settings of the classes
     ///   that code is in.
-    fn observed(&self, _unit: &str, inputs: &[String], shared: &[&[String]]) -> Result<Components> {
+    /// - `migrations`: the database migrations that change something the SQL it or the start
+    ///   sent names, or something hanging together with that (see `sql`).
+    fn observed(&self, unit: &str, inputs: &[String], shared: &[&[String]]) -> Result<Components> {
+        let test = internal(unit);
+        let mut parts = Components::new();
+        parts.insert("migrations", self.migrations_for(&test, inputs, shared));
+        if self.kind_of(&test) != Kind::Boot {
+            return Ok(parts);
+        }
+        parts.insert("settings", self.settings_for(shared));
         let mut executed = Digest::new();
         let mut inside: BTreeSet<u32> = BTreeSet::new();
         let mut named: BTreeSet<(u32, &str)> = BTreeSet::new();
         for input in inputs {
+            if sql::about_sql(input) {
+                continue;
+            }
             executed.field(input);
             let (class, member, handed) = match windows::used(input) {
                 Some(Used::Method { class, member }) => (class, Some(member), false),
@@ -1219,7 +1453,7 @@ impl Analysis for Model {
             };
             self.with_what_they_hold(&mut inside, self.named_in(texts));
         }
-        let mut parts = Components::new();
+
         if inside.iter().any(|i| self.classes[*i as usize].unbounded) {
             parts.insert("unbounded", self.everything());
         }
@@ -1320,7 +1554,15 @@ impl Analysis for Model {
     /// waits to be used, which covers one that is new. A change there can keep the application
     /// from starting, which any one test shows; what else it changes shows in the tests that
     /// run code of that class, and those depend on it themselves.
+    ///
+    ///
+    /// The same goes for the database migrations: whether they still apply shows wherever one
+    /// test has them applied, and what a migration changes shows in the tests whose SQL names
+    /// it.
     fn shared_check(&self, inputs: &[String]) -> Result<Option<(&'static str, String)>> {
+        if matches!(inputs, [only] if only == windows::MIGRATED_INPUT) {
+            return Ok(Some(("migrations-apply", self.migrations.clone())));
+        }
         let mut started: BTreeSet<&str> = BTreeSet::new();
         for input in inputs {
             match windows::used(input) {
@@ -1447,13 +1689,14 @@ impl SettingsFiles {
     }
 
     /// The settings of each class as they are set, for the keys handed to it or to a class
-    /// below it. Every other setting goes into `rest`: it counts for all.
+    /// below it. Every other setting goes into `rest`, under the file it is in: it counts for
+    /// all that read the file.
     fn by_class(
         &self,
         resources: &[Resource],
         classes: &[Class],
         asks: &[Asked],
-        rest: &mut Digest,
+        rest: &mut Vec<(usize, String)>,
     ) -> HashMap<u32, String> {
         let mut by_class = HashMap::new();
         if self.entries.is_empty() {
@@ -1487,8 +1730,17 @@ impl SettingsFiles {
             .collect();
 
         let mut handed: BTreeMap<u32, Vec<(&str, usize, &str, &str)>> = BTreeMap::new();
-        let mut for_all = Vec::new();
+        let digest = |rows: &mut Vec<(&str, usize, &str, &str)>, into: &mut Digest| {
+            rows.sort_unstable();
+            for (label, document, key, value) in rows {
+                into.field(label)
+                    .field(&document.to_string())
+                    .field(key)
+                    .field(value);
+            }
+        };
         for (resource, entries) in &self.entries {
+            let mut for_all = Vec::new();
             let label = resources[*resource].label.as_str();
             for entry in entries {
                 let key = settings::normalized(&entry.key);
@@ -1525,17 +1777,12 @@ impl SettingsFiles {
                     }
                 }
             }
-        }
-        let digest = |rows: &mut Vec<(&str, usize, &str, &str)>, into: &mut Digest| {
-            rows.sort_unstable();
-            for (label, document, key, value) in rows {
-                into.field(label)
-                    .field(&document.to_string())
-                    .field(key)
-                    .field(value);
+            if !for_all.is_empty() {
+                let mut of_the_file = Digest::new();
+                digest(&mut for_all, &mut of_the_file);
+                rest.push((*resource, of_the_file.finish()));
             }
-        };
-        digest(&mut for_all, rest);
+        }
 
         // A class below can hand what it is given to the class above, which then runs with it.
         let find = |name: &str| {
@@ -1848,6 +2095,18 @@ impl PathResolver {
         out
     }
 
+    /// The directory of migrations a string names as a place for a migration tool to look.
+    fn migration_location(&self, s: &str) -> Option<PathBuf> {
+        if !path_shaped(s) || !matches!(s.split_once(':'), Some(("filesystem" | "classpath", _))) {
+            return None;
+        }
+        let path = self.find(s)?;
+        self.resource_roots
+            .iter()
+            .any(|root| root.join(MIGRATIONS) == path)
+            .then_some(path)
+    }
+
     fn find(&self, s: &str) -> Option<PathBuf> {
         let rest = match s.split_once(':') {
             Some(("filesystem" | "classpath" | "file", rest)) => rest,
@@ -1991,6 +2250,26 @@ pub mod testkit {
 
         pub fn model(&self) -> Model {
             Model::load(Layout::new(self.root(), Path::new("."), None).unwrap()).unwrap()
+        }
+
+        /// The model as the test task `name` sees it.
+        pub fn model_for(&self, name: &str) -> Model {
+            let layout = Layout::new(self.root(), Path::new("."), None).unwrap();
+            Model::load(layout.for_task(name)).unwrap()
+        }
+
+        /// Writes what Gradle would have written down for the task `name`, from the build
+        /// files as they are now.
+        pub fn told(&self, name: &str, lines: &str) -> &Self {
+            let layout = Layout::new(self.root(), Path::new("."), None)
+                .unwrap()
+                .for_task(name);
+            let (told, from) = layout.told().unwrap();
+            let build_files = layout.build_files(&Default::default()).unwrap();
+            fs::create_dir_all(told.parent().unwrap()).unwrap();
+            fs::write(told, lines).unwrap();
+            fs::write(from, build_files).unwrap();
+            self
         }
 
         /// The model of the same directory read as a multiplatform module.
@@ -3106,7 +3385,7 @@ mod tests {
         let mail = |p: &Project| {
             p.file(SETTINGS, settings("changed", "b", "").as_bytes());
         };
-        let all = derived(&["app-resources"]);
+        let all = seen(&["settings"]);
 
         // Nobody asks for it; the framework's own.
         assert_eq!(
@@ -3280,29 +3559,290 @@ mod tests {
         let step = |rel: &str| {
             let from = p.model();
             p.file(rel, b"edited");
-            changed(&from, &p.model(), "app/BootTest")
+            let to = p.model();
+            (
+                changed(&from, &to, "app/BootTest"),
+                seen_changed(&from, &to, &[], &[]),
+            )
         };
 
+        // The settings files count through what they set (see the tests on settings).
         assert_eq!(
             step("src/main/resources/application.yml"),
-            ["app-resources"]
+            seen(&["settings"])
         );
         assert_eq!(
             step("src/main/resources/templates/mail.html"),
-            ["ambient-resources", "app-resources"]
+            derived(&["ambient-resources", "app-resources"])
         );
         assert_eq!(
             step("src/test/resources/application-test.yml"),
-            ["app-resources"]
+            seen(&["settings"])
         );
         assert_eq!(
             step("src/test/resources/META-INF/spring.factories"),
-            ["ambient-resources", "app-resources"]
+            derived(&["ambient-resources", "app-resources"])
+        );
+    }
+
+    /// A settings file for one profile is read by the applications that profile is on in.
+    #[test]
+    fn a_settings_file_for_a_profile_counts_where_the_profile_is_on() {
+        let p = Project::new();
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        p.file("src/main/resources/application.yml", b"spring.a: 1");
+        p.file("src/main/resources/application-local.yml", b"spring.a: 2");
+        p.file("src/test/resources/application-test.yml", b"spring.a: 3");
+        let edit = |rel: &str, text: &str, start: &[&str]| {
+            step(&p, &[], start, &|| {
+                p.file(rel, text.as_bytes());
+            })
+        };
+        let (local, test) = (
+            "src/main/resources/application-local.yml",
+            "src/test/resources/application-test.yml",
+        );
+
+        assert_eq!(edit(local, "spring.a: 4", &["p test"]), nothing());
+        assert_eq!(edit(test, "spring.a: 5", &["p test"]), seen(&["settings"]));
+        assert_eq!(
+            edit(local, "spring.a: 6", &["p test", "p local"]),
+            seen(&["settings"])
+        );
+        // The file for no profile is read by all.
+        assert_eq!(
+            edit(
+                "src/main/resources/application.yml",
+                "spring.a: 7",
+                &["p test"]
+            ),
+            seen(&["settings"])
+        );
+        // A start that told of no profile: which are on is not known.
+        assert_eq!(edit(local, "spring.a: 8", &[]), seen(&["settings"]));
+        // Something reads the file by its name, whatever is on.
+        p.file(
+            "src/main/resources/application.yml",
+            b"spring.config.import: classpath:application-local.yml",
+        );
+        assert_eq!(edit(local, "spring.a: 9", &["p test"]), seen(&["settings"]));
+    }
+
+    /// A migration counts for a full-context test whose SQL, or the SQL of the start it used,
+    /// names something the migration changes or something hanging together with that.
+    #[test]
+    fn a_migration_counts_for_the_full_context_tests_whose_sql_it_can_touch() {
+        let p = Project::new();
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        let migration = |name: &str, sql: &str| {
+            p.file(
+                &format!("src/main/resources/db/migration/{name}"),
+                sql.as_bytes(),
+            );
+        };
+        migration("V1__users.sql", "create table users (id bigint);");
+        migration(
+            "V2__notes.sql",
+            "create table notes (id bigint, user_id bigint references users (id));",
+        );
+        migration(
+            "V3__jobs.sql",
+            "create table jobs (id bigint); insert into notes values (1, null);",
+        );
+        let adding = |name: &'static str, sql: &'static str| move || migration(name, sql);
+
+        let reads_notes: &[&str] = &["m app/A#run()V", "t notes", "t select"];
+        let removes_users: &[&str] = &["T users", "T delete"];
+        assert_eq!(
+            step(
+                &p,
+                reads_notes,
+                &[],
+                &adding("V4.sql", "alter table jobs add x int;")
+            ),
+            nothing()
         );
         assert_eq!(
-            step("src/main/resources/db/migration/V2__more.sql"),
+            step(
+                &p,
+                reads_notes,
+                &[],
+                &adding("V5.sql", "insert into users values (1);")
+            ),
+            seen(&["migrations"])
+        );
+        assert_eq!(
+            step(
+                &p,
+                &["t users"],
+                &[],
+                &adding("V6.sql", "alter table notes add y int;")
+            ),
+            nothing()
+        );
+        assert_eq!(
+            step(
+                &p,
+                removes_users,
+                &[],
+                &adding("V7.sql", "alter table notes add z int;")
+            ),
+            nothing()
+        );
+        assert_eq!(
+            step(
+                &p,
+                removes_users,
+                &[],
+                &adding("V7b.sql", "alter table notes drop column id;")
+            ),
+            seen(&["migrations"])
+        );
+        // The start's SQL is every test's that used the start.
+        assert_eq!(
+            step(
+                &p,
+                &[],
+                &["t jobs"],
+                &adding("V8.sql", "alter table jobs add w int;")
+            ),
+            seen(&["migrations"])
+        );
+        // SQL that could not be watched takes every file, and so does a file that cannot be
+        // followed.
+        assert_eq!(
+            step(
+                &p,
+                &["t *"],
+                &[],
+                &adding("V9.sql", "alter table jobs add u int;")
+            ),
+            seen(&["migrations"])
+        );
+        assert_eq!(
+            step(
+                &p,
+                reads_notes,
+                &[],
+                &adding("V10.sql", "select setval('jobs_id_seq', 9);")
+            ),
+            seen(&["migrations"])
+        );
+    }
+
+    /// Whether the migrations still apply shows wherever one test has them applied: the tests
+    /// that did share that, and one of them running again is enough.
+    #[test]
+    fn one_test_checks_that_the_migrations_still_apply() {
+        let p = Project::new();
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        p.file(
+            "src/main/resources/db/migration/V1__a.sql",
+            b"create table a ();",
+        );
+        let applied = lines(&[windows::MIGRATED_INPUT]);
+        let started = lines(&["m app/A#<init>()V"]);
+        let before = p.model();
+
+        p.file(
+            "src/main/resources/db/migration/V2__b.sql",
+            b"create table b ();",
+        );
+        let after = p.model();
+
+        let (was, is) = (
+            before.shared_check(&applied).unwrap().unwrap(),
+            after.shared_check(&applied).unwrap().unwrap(),
+        );
+        assert_eq!((was.0, is.0), ("migrations-apply", "migrations-apply"));
+        assert_ne!(was.1, is.1);
+        assert_eq!(
+            before.shared_check(&started).unwrap(),
+            after.shared_check(&started).unwrap()
+        );
+    }
+
+    /// A test with a container of its own is watched for its SQL alone: its code is followed
+    /// through the bytecode as before.
+    #[test]
+    fn a_container_test_depends_on_the_migrations_its_sql_can_be_touched_by() {
+        let p = Project::new();
+        p.main(class("app/Repo"));
+        p.test(
+            class("app/DbTest")
+                .refs(&[
+                    "org/testcontainers/containers/PostgreSQLContainer",
+                    "app/Repo",
+                ])
+                .strings(&["filesystem:src/main/resources/db/migration"]),
+        );
+        let migration = |name: &str, sql: &str| {
+            p.file(
+                &format!("src/main/resources/db/migration/{name}"),
+                sql.as_bytes(),
+            );
+        };
+        migration("V1.sql", "create table users (id bigint);");
+        migration("V2.sql", "create table jobs (id bigint);");
+        let before = p.model();
+        migration("V3.sql", "alter table jobs add x int;");
+        let after = p.model();
+        let seen = |model: &Model, inputs: &[&str], shared: &[&[String]]| {
+            model
+                .observed("app.DbTest", &lines(inputs), shared)
+                .unwrap()
+        };
+        let applied = lines(&[windows::MIGRATED_INPUT]);
+
+        assert!(before.observes("app.DbTest"));
+        assert!(changed(&before, &after, "app/DbTest").is_empty());
+        // Its own code is not what it was watched for.
+        assert_eq!(
+            seen(&before, &["t users", "m app/Repo#find()V"], &[&applied])
+                .into_keys()
+                .collect::<Vec<_>>(),
             ["migrations"]
         );
+        assert_eq!(
+            seen(&before, &["t users"], &[&applied]),
+            seen(&after, &["t users"], &[&applied])
+        );
+        assert_ne!(
+            seen(&before, &["t jobs"], &[&applied]),
+            seen(&after, &["t jobs"], &[&applied])
+        );
+        // It names where the migrations are, and no tool was seen reading them for it: how
+        // it uses the place is not known.
+        assert_ne!(
+            seen(&before, &["t users"], &[]),
+            seen(&after, &["t users"], &[])
+        );
+    }
+
+    /// A test nobody watches that names where the migrations are depends on all of them.
+    #[test]
+    fn a_place_for_a_migration_tool_is_a_directory_like_any_other_for_an_unwatched_test() {
+        let p = Project::new();
+        p.test(
+            class("app/PlainTest")
+                .refs(&["java/nio/file/Files"])
+                .strings(&["classpath:db/migration"]),
+        );
+        p.file(
+            "src/main/resources/db/migration/V1.sql",
+            b"create table users ();",
+        );
+        // A directory is hashed when it is first asked for.
+        let before = p.model().parts("app/PlainTest").unwrap();
+
+        p.file(
+            "src/main/resources/db/migration/V2.sql",
+            b"create table jobs ();",
+        );
+
+        let after = p.model().parts("app/PlainTest").unwrap();
+        assert_ne!(before["literal-paths"], after["literal-paths"]);
+        assert_eq!(before["reach"], after["reach"]);
     }
 
     #[test]
@@ -3464,6 +4004,99 @@ mod tests {
             ["ambient-resources"]
         );
         assert!(changed(&before, &after, "app/PlainTest").is_empty());
+    }
+
+    /// A build file matters through what the build gives the test task: where Gradle wrote
+    /// that down from the build files as they are, an edit that leaves it alone re-runs nothing.
+    #[test]
+    fn a_build_file_counts_through_what_the_build_gives_the_task() {
+        let p = Project::new();
+        p.main(class("app/A"));
+        p.test(class("app/ATest").refs(&["app/A"]));
+        p.file("build.gradle.kts", b"plugins {}");
+        p.told(
+            "test",
+            "gradle 9.0\nfar <gradle>/caches/modules-2/a/lib-1.0.jar 10\n",
+        );
+        let before = p.model_for("test");
+
+        p.file("build.gradle.kts", b"plugins {}\ntasks.register(\"lint\")");
+        p.told(
+            "test",
+            "gradle 9.0\nfar <gradle>/caches/modules-2/a/lib-1.0.jar 10\n",
+        );
+        let lint_added = p.model_for("test");
+        p.file("gradle/libs.versions.toml", b"lib = \"1.1\"");
+        p.told(
+            "test",
+            "gradle 9.0\nfar <gradle>/caches/modules-2/b/lib-1.1.jar 12\n",
+        );
+        let library_moved = p.model_for("test");
+
+        assert!(changed(&before, &lint_added, "app/ATest").is_empty());
+        assert_eq!(changed(&lint_added, &library_moved, "app/ATest"), ["build"]);
+    }
+
+    /// A task that lists its tests by name changes that list with every new class. Only the
+    /// names that can pick a class, or a test in it, count for that class.
+    #[test]
+    fn a_name_the_task_picks_counts_for_the_class_it_can_match() {
+        let p = Project::new();
+        p.test(class("app/ATest")).test(class("app/BTest"));
+        let lines = |patterns: &[&str]| {
+            let picked: String = patterns.iter().map(|p| format!("filter+ {p}\n")).collect();
+            format!("gradle 9.0\n{picked}")
+        };
+        p.told("smoke", &lines(&["app.ATest"]));
+        let before = p.model_for("smoke");
+
+        p.told("smoke", &lines(&["app.ATest", "app.BTest"]));
+        let b_added = p.model_for("smoke");
+        p.told(
+            "smoke",
+            &lines(&["app.ATest", "app.BTest", "BTest.slow", "app.ATestKit"]),
+        );
+        let one_of_b = p.model_for("smoke");
+        p.told("smoke", &lines(&["app.ATest", "app.BTest", "app.*"]));
+        let wildcard = p.model_for("smoke");
+        p.told("smoke", "gradle 9.0\n");
+        let all = p.model_for("smoke");
+
+        assert!(changed(&before, &b_added, "app/ATest").is_empty());
+        assert_eq!(changed(&before, &b_added, "app/BTest"), ["selection"]);
+        assert!(changed(&b_added, &one_of_b, "app/ATest").is_empty());
+        assert_eq!(changed(&b_added, &one_of_b, "app/BTest"), ["selection"]);
+        assert_eq!(changed(&b_added, &wildcard, "app/ATest"), ["selection"]);
+        assert_eq!(changed(&b_added, &all, "app/ATest"), ["selection"]);
+    }
+
+    /// What Gradle wrote down stands for the build files it was written from, and for no
+    /// others: after an edit, until Gradle has written again, the build files count as before.
+    #[test]
+    fn what_was_written_down_from_other_build_files_is_not_used() {
+        let p = Project::new();
+        p.main(class("app/A"));
+        p.test(class("app/ATest").refs(&["app/A"]));
+        p.file("build.gradle.kts", b"plugins {}");
+        p.told("test", "gradle 9.0\n");
+        let before = p.model_for("test");
+
+        p.file("gradle/quality.gradle.kts", b"tasks.register(\"lint\")");
+        let edited = p.model_for("test");
+        let another_task = p.model_for("smokeTest");
+        p.told("test", "not what Gradle writes\n");
+        let unreadable = p.model_for("test");
+
+        assert_eq!(changed(&before, &edited, "app/ATest"), ["build"]);
+        assert_eq!(changed(&before, &another_task, "app/ATest"), ["build"]);
+        assert_eq!(
+            edited.parts("app/ATest").unwrap()["build"],
+            another_task.parts("app/ATest").unwrap()["build"]
+        );
+        assert_eq!(
+            edited.parts("app/ATest").unwrap()["build"],
+            unreadable.parts("app/ATest").unwrap()["build"]
+        );
     }
 
     #[test]

@@ -268,14 +268,26 @@ fn remember(
             .unit(scope, unit)
             .and_then(|k| k.seen(&base).first().map(|seen| seen.shared.clone()))
             .unwrap_or_default();
-        let after = match (before.as_slice(), used.shared) {
-            ([before], [_]) => Some(before.as_str()),
+        // What it shares as before stays what it is; where one thing went and one came, the
+        // new one is the old one found again.
+        let gone: Vec<&String> = before
+            .iter()
+            .filter(|id| !used.shared.contains(id))
+            .collect();
+        let came: Vec<&String> = used
+            .shared
+            .iter()
+            .filter(|id| !before.contains(id))
+            .collect();
+        let after = match (gone.as_slice(), came.as_slice()) {
+            ([gone], [came]) => Some((came.as_str(), gone.as_str())),
             _ => None,
         };
         for id in used.shared {
             let Some(inputs) = used.behind.get(id) else {
                 bail!("the run reported no inputs for the shared id {id} of {unit}");
             };
+            let after = after.filter(|(came, _)| came == id).map(|(_, gone)| gone);
             state.share(scope, id, inputs.clone(), after);
         }
         let mut set_up = before.clone();
@@ -952,6 +964,52 @@ mod tests {
         // Both stand for the earlier state as well.
         set(&mut analysis, "check s", "1");
         assert!(select(&analysis, &state, "s").unwrap().is_empty());
+    }
+
+    /// A unit can share two things. One it shares under the same id as before says nothing
+    /// about which of them the new id is: the one that went is.
+    #[test]
+    fn of_two_things_shared_the_one_that_went_is_what_the_new_one_continues() {
+        let mut analysis = FakeAnalysis::default()
+            .unit("a", &[("reach", "a1")])
+            .unit("b", &[("reach", "b1")]);
+        analysis.world = Some(
+            ["x", "s", "u", "k", "check s", "check u", "check k"]
+                .iter()
+                .map(|input| (input.to_string(), "1".to_string()))
+                .collect(),
+        );
+        analysis.checking = true;
+        let mut state = State::default();
+        let run = |state: &mut State, analysis: &FakeAnalysis, unit: &str, set_up: &str| {
+            let run = results(&[(
+                unit,
+                UnitResult {
+                    shared: vec![set_up.to_string(), "kept".to_string()],
+                    ..used(&["x"])
+                },
+            )]);
+            let behind = HashMap::from([
+                ("g".to_string(), vec!["s".to_string()]),
+                ("g2".to_string(), vec!["s".to_string(), "u".to_string()]),
+                ("kept".to_string(), vec!["k".to_string()]),
+            ]);
+            let asked = HashSet::from([unit.to_string()]);
+            record(analysis, state, "s", &run, &behind, Some(&asked), true).unwrap();
+        };
+        run(&mut state, &analysis, "a", "g");
+        run(&mut state, &analysis, "b", "g");
+        // `a` runs again for a reason of its own, and what is set up has grown by `u`.
+        set(&mut analysis, "x", "2");
+        run(&mut state, &analysis, "a", "g2");
+        set(&mut analysis, "x", "1");
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+
+        // `g` and `g2` are one thing: one unit checks it for both.
+        set(&mut analysis, "check s", "2");
+        let stale = select(&analysis, &state, "s").unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].why, ["check"]);
     }
 
     #[test]
