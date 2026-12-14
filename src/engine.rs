@@ -1,7 +1,7 @@
 //! Deciding which units must run and remembering the ones that passed. Nothing here knows
 //! about a particular language.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -24,22 +24,53 @@ pub struct Stale {
 
 pub fn select(analysis: &dyn Analysis, state: &State, scope: &str) -> Result<Vec<Stale>> {
     let mut stale = Vec::new();
+    // Shared inputs: the up-to-date units using each, in order, and the ids a stale unit used.
+    let mut fresh: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut shares: HashMap<&str, &[String]> = HashMap::new();
+    let mut rerun: HashSet<&str> = HashSet::new();
     for unit in analysis.units() {
         let mut parts = analysis.components(unit)?;
         let known = state.unit(scope, unit);
         // An observed unit can only be vouched for when it was watched running this code: the
         // inputs seen then are checked now.
         let mut watched = true;
+        // What the unit shared when this code of its own was last watched.
+        let mut shared: &[String] = &[];
         if analysis.observes(unit) {
-            let base = stack::key(analysis.id(), &parts);
-            match known.and_then(|k| k.inputs(&base)) {
-                Some(inputs) => parts.extend(analysis.observed(unit, inputs)?),
-                None => watched = false,
+            let derived = parts.clone();
+            let base = stack::key(analysis.id(), &derived);
+            watched = false;
+            // Each green run of this code stands for itself: the unit is up to date when what
+            // any of them used is unchanged. The latest one explains a re-run.
+            for (nth, seen) in known.into_iter().flat_map(|k| k.seen(&base)).enumerate() {
+                if nth == 0 {
+                    shared = &seen.shared;
+                }
+                let Some(groups) = state.shared_inputs(scope, &seen.shared) else {
+                    continue;
+                };
+                let mut with = derived.clone();
+                with.extend(analysis.observed(unit, &seen.inputs, &groups)?);
+                let hit = known.is_some_and(|k| k.knows(&stack::key(analysis.id(), &with)));
+                if hit || !watched {
+                    (parts, watched) = (with, true);
+                }
+                if hit {
+                    shared = &seen.shared;
+                    break;
+                }
             }
         }
         if watched && known.is_some_and(|k| k.knows(&stack::key(analysis.id(), &parts))) {
+            for id in shared {
+                fresh.entry(id).or_default().push(unit);
+            }
+            shares.insert(unit, shared);
             continue;
         }
+        // By running again as the code it was, the unit sets the same thing up again. One
+        // whose own code changed may set up something else.
+        rerun.extend(shared.iter().map(String::as_str));
         let why = match known {
             None => vec!["new".to_string()],
             Some(k) => {
@@ -71,6 +102,34 @@ pub fn select(analysis: &dyn Analysis, state: &State, scope: &str) -> Result<Vec
                 .is_some_and(|k| k.outcome == Outcome::Absent),
         });
     }
+
+    // What units share is set up once for all of them, so one of them running is enough to
+    // see that it still can be: where none is stale already, the first one is run. That holds
+    // along a line: the ids on it are one thing as units found it at different times.
+    let mut covered: HashSet<&str> = rerun.iter().map(|id| state.line(scope, id)).collect();
+    for (id, units) in fresh {
+        if covered.contains(state.line(scope, id)) {
+            continue;
+        }
+        let Some(shared) = state.shared(scope, id) else {
+            continue;
+        };
+        let Some((name, check)) = analysis.shared_check(&shared.inputs)? else {
+            continue;
+        };
+        if shared.checked.contains(&check) {
+            continue;
+        }
+        let unit = units[0];
+        covered.extend(shares[unit].iter().map(|id| state.line(scope, id)));
+        stale.push(Stale {
+            unit: unit.to_string(),
+            kind: analysis.kind(unit),
+            why: vec![name.to_string()],
+            absent_before: false,
+        });
+    }
+    stale.sort_by(|a, b| a.unit.cmp(&b.unit));
     Ok(stale)
 }
 
@@ -114,6 +173,7 @@ pub fn record(
     state: &mut State,
     scope: &str,
     results: &HashMap<String, UnitResult>,
+    shared: &HashMap<String, Vec<String>>,
     asked: Option<&HashSet<String>>,
     complete: bool,
 ) -> Result<Recorded> {
@@ -124,19 +184,21 @@ pub fn record(
         }
         let result = results.get(unit);
         recorded.seconds += result.map_or(0.0, |r| r.seconds);
-        let (outcome, inputs) = match result {
+        let (outcome, seen) = match result {
             Some(result) if !result.passed => {
                 recorded.failing.push(unit.clone());
                 continue;
             }
-            // Green, but nobody watched what it used: it cannot be vouched for later.
+            // Green, but nobody watched what it used: it cannot be vouched for later. If that
+            // was because it used to produce no result, the next run watches it.
             Some(result) if analysis.observes(unit) && result.inputs.is_none() => {
+                state.forget_absence(scope, unit);
                 recorded.unknown += 1;
                 continue;
             }
             Some(result) => {
                 recorded.green += 1;
-                (Outcome::Green, result.inputs.as_deref())
+                (Outcome::Green, Some(result))
             }
             None if complete => {
                 recorded.absent += 1;
@@ -147,16 +209,24 @@ pub fn record(
                 continue;
             }
         };
-        remember(
-            analysis,
-            state,
-            scope,
-            unit,
-            outcome,
-            inputs.unwrap_or_default(),
-        )?;
+        let used = Used {
+            inputs: seen.and_then(|r| r.inputs.as_deref()).unwrap_or_default(),
+            shared: seen.map_or(&[], |r| &r.shared),
+            behind: shared,
+        };
+        remember(analysis, state, scope, unit, outcome, &used)?;
     }
+    state.prune_shared(scope);
     Ok(recorded)
+}
+
+/// What a run saw one unit use.
+struct Used<'a> {
+    inputs: &'a [String],
+    /// Ids of the shared inputs among them.
+    shared: &'a [String],
+    /// The inputs behind every shared id of the run.
+    behind: &'a HashMap<String, Vec<String>>,
 }
 
 /// Declares every unit up to date without running it, except the observed ones: what they use
@@ -170,8 +240,13 @@ pub fn seed(analysis: &dyn Analysis, state: &mut State, scope: &str) -> Result<u
     if units.is_empty() && !analysis.units().is_empty() {
         bail!("this stack learns what a unit uses by running it, so there is nothing to seed");
     }
+    let nothing = Used {
+        inputs: &[],
+        shared: &[],
+        behind: &HashMap::new(),
+    };
     for unit in &units {
-        remember(analysis, state, scope, unit, Outcome::Seed, &[])?;
+        remember(analysis, state, scope, unit, Outcome::Seed, &nothing)?;
     }
     Ok(units.len())
 }
@@ -182,13 +257,57 @@ fn remember(
     scope: &str,
     unit: &str,
     outcome: Outcome,
-    inputs: &[String],
+    used: &Used,
 ) -> Result<()> {
     let mut parts = analysis.components(unit)?;
     if analysis.observes(unit) {
         let base = stack::key(analysis.id(), &parts);
-        parts.extend(analysis.observed(unit, inputs)?);
-        state.observe(scope, unit, base, inputs.to_vec());
+        // By running, the unit set up what it shares now. Where its own code is what it was,
+        // that has taken the place of what it shared then, and both are vouched for.
+        let before: Vec<String> = state
+            .unit(scope, unit)
+            .and_then(|k| k.seen(&base).first().map(|seen| seen.shared.clone()))
+            .unwrap_or_default();
+        let after = match (before.as_slice(), used.shared) {
+            ([before], [_]) => Some(before.as_str()),
+            _ => None,
+        };
+        for id in used.shared {
+            let Some(inputs) = used.behind.get(id) else {
+                bail!("the run reported no inputs for the shared id {id} of {unit}");
+            };
+            state.share(scope, id, inputs.clone(), after);
+        }
+        let mut set_up = before.clone();
+        set_up.extend(used.shared.iter().cloned());
+        let groups: Vec<&[String]> = used
+            .shared
+            .iter()
+            .map(|id| used.behind[id].as_slice())
+            .collect();
+        parts.extend(analysis.observed(unit, used.inputs, &groups)?);
+        state.observe(
+            scope,
+            unit,
+            base,
+            used.inputs.to_vec(),
+            used.shared.to_vec(),
+        );
+        if outcome == Outcome::Green {
+            let lines: HashSet<String> = set_up
+                .iter()
+                .map(|id| state.line(scope, id).to_string())
+                .collect();
+            for id in state.on_lines(scope, &lines) {
+                let check = match state.shared(scope, &id) {
+                    Some(shared) => analysis.shared_check(&shared.inputs)?,
+                    None => None,
+                };
+                if let Some((_, check)) = check {
+                    state.checked(scope, &id, check);
+                }
+            }
+        }
     }
     let key = stack::key(analysis.id(), &parts);
     let last = parts
@@ -223,12 +342,14 @@ pub fn run(
         return Ok(0);
     }
 
-    let units: Vec<String> = stale.into_iter().map(|s| s.unit).collect();
-    let watch = units
+    // Watching costs the whole run something: a unit that produced no result the last time is
+    // asked again without it.
+    let watch = stale
         .iter()
-        .filter(|unit| analysis.observes(unit))
-        .cloned()
+        .filter(|s| !s.absent_before && analysis.observes(&s.unit))
+        .map(|s| s.unit.clone())
         .collect();
+    let units: Vec<String> = stale.into_iter().map(|s| s.unit).collect();
     let execution = stack.execute(&units, &watch)?;
 
     // Other worktrees may have recorded into the shared file while the tests ran, and may be
@@ -240,6 +361,7 @@ pub fn run(
             state,
             scope,
             &execution.results,
+            &execution.shared,
             Some(&asked),
             execution.complete,
         )
@@ -266,6 +388,7 @@ mod tests {
             passed: true,
             seconds: 1.0,
             inputs: None,
+            shared: Vec::new(),
         }
     }
 
@@ -274,6 +397,7 @@ mod tests {
             passed: false,
             seconds: 1.0,
             inputs: None,
+            shared: Vec::new(),
         }
     }
 
@@ -306,6 +430,7 @@ mod tests {
             &mut state,
             "",
             &results(&[("a", passed()), ("b", passed())]),
+            &HashMap::new(),
             None,
             true,
         )
@@ -338,6 +463,7 @@ mod tests {
             &mut state,
             "",
             &results(&[("a", passed()), ("b", passed())]),
+            &HashMap::new(),
             None,
             true,
         )
@@ -365,6 +491,7 @@ mod tests {
             &mut state,
             "",
             &results(&[("a", failed())]),
+            &HashMap::new(),
             Some(&asked),
             false,
         )
@@ -377,6 +504,7 @@ mod tests {
             &mut state,
             "",
             &results(&[("a", passed())]),
+            &HashMap::new(),
             Some(&asked),
             true,
         )
@@ -392,11 +520,29 @@ mod tests {
         let analysis = analysis();
         let mut state = State::default();
 
-        let recorded = record(&analysis, &mut state, "", &HashMap::new(), None, false).unwrap();
+        let recorded = record(
+            &analysis,
+            &mut state,
+            "",
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(recorded.unknown, 3);
         assert_eq!(select(&analysis, &state, "").unwrap().len(), 3);
 
-        record(&analysis, &mut state, "", &HashMap::new(), None, true).unwrap();
+        record(
+            &analysis,
+            &mut state,
+            "",
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            true,
+        )
+        .unwrap();
         assert!(select(&analysis, &state, "").unwrap().is_empty());
     }
 
@@ -412,6 +558,7 @@ mod tests {
             &mut state,
             "",
             &results(&[("b", passed())]),
+            &HashMap::new(),
             None,
             false,
         )
@@ -443,7 +590,16 @@ mod tests {
         let mut analysis = watching();
         let mut state = State::default();
         let run = results(&[("a", used(&["x"])), ("b", used(&["y"]))]);
-        record(&analysis, &mut state, "s", &run, None, false).unwrap();
+        record(
+            &analysis,
+            &mut state,
+            "s",
+            &run,
+            &HashMap::new(),
+            None,
+            false,
+        )
+        .unwrap();
         assert!(select(&analysis, &state, "s").unwrap().len() == 1); // helper never ran
 
         analysis
@@ -464,12 +620,57 @@ mod tests {
         assert_eq!(names(&select(&analysis, &state, "s").unwrap()), ["helper"]);
     }
 
+    /// Another worktree, or the same one a commit later, runs the unit on other code and sees
+    /// it use something else. The earlier run still stands for the earlier state.
+    #[test]
+    fn what_a_later_run_used_does_not_take_away_what_an_earlier_one_stands_for() {
+        let mut analysis = watching();
+        let mut state = State::default();
+        let set = |analysis: &mut FakeAnalysis, input: &str, value: &str| {
+            analysis
+                .world
+                .as_mut()
+                .unwrap()
+                .insert(input.to_string(), value.to_string());
+        };
+        let green = |analysis: &FakeAnalysis, state: &mut State, inputs: &[&str]| {
+            let run = results(&[("a", used(inputs)), ("b", used(&["y"]))]);
+            record(analysis, state, "s", &run, &HashMap::new(), None, true).unwrap();
+        };
+        green(&analysis, &mut state, &["x"]);
+
+        set(&mut analysis, "x", "2");
+        set(&mut analysis, "z", "1");
+        assert_eq!(names(&select(&analysis, &state, "s").unwrap()), ["a"]);
+        green(&analysis, &mut state, &["x", "z"]);
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+
+        set(&mut analysis, "x", "1");
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+        // And the later one for the later state.
+        set(&mut analysis, "x", "2");
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+        set(&mut analysis, "z", "2");
+        let stale = select(&analysis, &state, "s").unwrap();
+        assert_eq!(names(&stale), ["a"]);
+        assert_eq!(stale[0].why, ["inputs"]);
+    }
+
     #[test]
     fn changed_code_was_never_watched_so_it_runs_whatever_its_old_inputs_say() {
         let mut analysis = watching();
         let mut state = State::default();
         let run = results(&[("a", used(&["x"])), ("b", used(&["y"]))]);
-        record(&analysis, &mut state, "s", &run, None, true).unwrap();
+        record(
+            &analysis,
+            &mut state,
+            "s",
+            &run,
+            &HashMap::new(),
+            None,
+            true,
+        )
+        .unwrap();
         assert!(select(&analysis, &state, "s").unwrap().is_empty());
 
         analysis.set("a", "reach", "a2");
@@ -479,7 +680,16 @@ mod tests {
 
         // The new code turns out to use something else; that is what counts from now on.
         let rerun = results(&[("a", used(&["y"]))]);
-        record(&analysis, &mut state, "s", &rerun, None, false).unwrap();
+        record(
+            &analysis,
+            &mut state,
+            "s",
+            &rerun,
+            &HashMap::new(),
+            None,
+            false,
+        )
+        .unwrap();
         analysis
             .world
             .as_mut()
@@ -500,7 +710,16 @@ mod tests {
         let mut state = State::default();
         let run = results(&[("a", passed()), ("b", used(&["y"]))]);
 
-        let recorded = record(&analysis, &mut state, "s", &run, None, false).unwrap();
+        let recorded = record(
+            &analysis,
+            &mut state,
+            "s",
+            &run,
+            &HashMap::new(),
+            None,
+            false,
+        )
+        .unwrap();
 
         assert_eq!((recorded.green, recorded.unknown), (1, 2));
         assert_eq!(
@@ -523,7 +742,16 @@ mod tests {
 
         // `b` needs no inputs to be remembered; `a` does.
         let results = HashMap::from([("a".to_string(), passed()), ("b".to_string(), passed())]);
-        let recorded = record(&analysis, &mut state, "", &results, None, true).unwrap();
+        let recorded = record(
+            &analysis,
+            &mut state,
+            "",
+            &results,
+            &HashMap::new(),
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!((recorded.green, recorded.unknown), (1, 1));
         assert_eq!(names(&select(&analysis, &state, "").unwrap()), ["a"]);
 
@@ -555,6 +783,290 @@ mod tests {
 
         assert_eq!(*stack.executed.borrow(), [["a", "b", "helper"]]);
         assert_eq!(*stack.watched.borrow(), [["a"]]);
+    }
+
+    /// `a` and `b` use the same thing set up once ("g", behind it the inputs `s` and `t`), `c`
+    /// uses nothing of the kind. Returns the analysis and the state after one green run.
+    fn sharing(checking: bool) -> (FakeAnalysis, State) {
+        let mut analysis = FakeAnalysis::default()
+            .unit("a", &[("reach", "a1")])
+            .unit("b", &[("reach", "b1")])
+            .unit("c", &[("reach", "c1")]);
+        analysis.world = Some(
+            ["x", "s", "t", "check s", "check t"]
+                .iter()
+                .map(|input| (input.to_string(), "1".to_string()))
+                .collect(),
+        );
+        analysis.checking = checking;
+        let mut state = State::default();
+        record_sharing(&analysis, &mut state, &["a", "b", "c"]);
+        (analysis, state)
+    }
+
+    /// A green run of these units, as `sharing` describes them.
+    fn record_sharing(analysis: &FakeAnalysis, state: &mut State, units: &[&str]) {
+        let share = |inputs: &[&str]| UnitResult {
+            shared: vec!["g".to_string()],
+            ..used(inputs)
+        };
+        let all = results(&[("a", share(&["x"])), ("b", share(&[])), ("c", used(&[]))]);
+        let run: HashMap<String, UnitResult> = all
+            .into_iter()
+            .filter(|(unit, _)| units.contains(&unit.as_str()))
+            .collect();
+        let behind = HashMap::from([("g".to_string(), vec!["s".to_string(), "t".to_string()])]);
+        let asked = units.iter().map(|unit| unit.to_string()).collect();
+        record(analysis, state, "s", &run, &behind, Some(&asked), true).unwrap();
+    }
+
+    fn set(analysis: &mut FakeAnalysis, input: &str, value: &str) {
+        analysis
+            .world
+            .as_mut()
+            .unwrap()
+            .insert(input.to_string(), value.to_string());
+    }
+
+    #[test]
+    fn what_units_share_is_stored_once_and_counts_for_each_of_them() {
+        let (mut analysis, state) = sharing(false);
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+        assert_eq!(state.shared("s", "g").unwrap().inputs, ["s", "t"]);
+        assert_eq!(state.unit("s", "a").unwrap().observed[0].inputs, ["x"]);
+
+        set(&mut analysis, "t", "2");
+        let stale = select(&analysis, &state, "s").unwrap();
+
+        assert_eq!(names(&stale), ["a", "b"]);
+        assert_eq!(stale[0].why, ["shared"]);
+    }
+
+    #[test]
+    fn a_run_must_say_what_is_behind_everything_it_calls_shared() {
+        let (analysis, _) = sharing(false);
+        let run = results(&[(
+            "a",
+            UnitResult {
+                shared: vec!["g".to_string()],
+                ..used(&[])
+            },
+        )]);
+
+        let recorded = record(
+            &analysis,
+            &mut State::default(),
+            "s",
+            &run,
+            &HashMap::new(),
+            None,
+            false,
+        );
+
+        assert!(recorded.is_err());
+    }
+
+    #[test]
+    fn a_changed_check_of_what_units_share_runs_one_of_them() {
+        let (mut analysis, mut state) = sharing(true);
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+
+        set(&mut analysis, "check s", "2");
+        let stale = select(&analysis, &state, "s").unwrap();
+        assert_eq!(names(&stale), ["a"]);
+        assert_eq!(stale[0].why, ["check"]);
+
+        // It passed: the others are vouched for as well, here and back at the earlier state.
+        record_sharing(&analysis, &mut state, &["a"]);
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+        set(&mut analysis, "check s", "1");
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_unit_that_runs_anyway_does_the_checking_of_what_it_shares() {
+        let (mut analysis, mut state) = sharing(true);
+        set(&mut analysis, "check s", "2");
+        set(&mut analysis, "x", "2");
+
+        let stale = select(&analysis, &state, "s").unwrap();
+        assert_eq!(names(&stale), ["a"]);
+        assert_eq!(stale[0].why, ["inputs"]);
+
+        record_sharing(&analysis, &mut state, &["a"]);
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+    }
+
+    /// A unit whose own code changed may set something else up than it did: what it shared
+    /// before is checked by a unit that still is what it was.
+    #[test]
+    fn a_unit_whose_own_code_changed_does_not_check_what_it_shared_before() {
+        let (mut analysis, mut state) = sharing(true);
+        set(&mut analysis, "check s", "2");
+        analysis.set("b", "reach", "b2");
+
+        let stale = select(&analysis, &state, "s").unwrap();
+        assert_eq!(names(&stale), ["a", "b"]);
+        assert_eq!(
+            (&stale[0].why, &stale[1].why),
+            (&vec!["check".to_string()], &vec!["reach".to_string()])
+        );
+
+        record_sharing(&analysis, &mut state, &["a", "b"]);
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+    }
+
+    /// What a unit sets up changes its id with the code. The unit that ran again and the ones
+    /// that did not still share one thing: one of them checks it for all.
+    #[test]
+    fn what_one_unit_set_up_anew_is_still_checked_once_for_all_that_shared_it() {
+        let (mut analysis, mut state) = sharing(true);
+        for input in ["u", "check u"] {
+            set(&mut analysis, input, "1");
+        }
+        // `a` runs again for a reason of its own, and what is set up has grown by `u`.
+        set(&mut analysis, "x", "2");
+        let anew = |state: &mut State, analysis: &FakeAnalysis, unit: &str, inputs: &[&str]| {
+            let run = results(&[(
+                unit,
+                UnitResult {
+                    shared: vec!["g2".to_string()],
+                    ..used(inputs)
+                },
+            )]);
+            let behind =
+                HashMap::from([("g2".to_string(), ["s", "t", "u"].map(String::from).to_vec())]);
+            let asked = HashSet::from([unit.to_string()]);
+            record(analysis, state, "s", &run, &behind, Some(&asked), true).unwrap();
+        };
+        anew(&mut state, &analysis, "a", &["x"]);
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+
+        set(&mut analysis, "check s", "2");
+        let stale = select(&analysis, &state, "s").unwrap();
+        assert_eq!(names(&stale), ["b"]);
+        assert_eq!(stale[0].why, ["check"]);
+
+        anew(&mut state, &analysis, "b", &[]);
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+        // Both stand for the earlier state as well.
+        set(&mut analysis, "check s", "1");
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_check_is_asked_for_again() {
+        let (mut analysis, mut state) = sharing(true);
+        set(&mut analysis, "check s", "2");
+        let run = results(&[("a", failed())]);
+        let asked = HashSet::from(["a".to_string()]);
+
+        let recorded = record(
+            &analysis,
+            &mut state,
+            "s",
+            &run,
+            &HashMap::new(),
+            Some(&asked),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(recorded.failing, ["a"]);
+        assert_eq!(names(&select(&analysis, &state, "s").unwrap()), ["a"]);
+    }
+
+    #[test]
+    fn what_no_unit_shares_any_more_is_dropped() {
+        let (analysis, mut state) = sharing(false);
+
+        // Each unit remembers what its last four differing green runs used: so many later
+        // ones that share nothing leave no run that did.
+        for nth in 0..4 {
+            let input = format!("n{nth}");
+            let alone = results(&[("a", used(&[&input])), ("b", used(&[&input]))]);
+            record(
+                &analysis,
+                &mut state,
+                "s",
+                &alone,
+                &HashMap::new(),
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(state.shared("s", "g").is_some(), nth < 3);
+        }
+
+        assert!(select(&analysis, &state, "s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_loop_passes_on_what_the_units_of_a_run_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let (analysis, _) = sharing(true);
+        let mut stack = FakeStack {
+            analysis,
+            uses: ["a", "b", "c"]
+                .iter()
+                .map(|unit| (unit.to_string(), Vec::new()))
+                .collect(),
+            shares: ["a", "b"]
+                .iter()
+                .map(|unit| (unit.to_string(), vec!["g".to_string()]))
+                .collect(),
+            shared: HashMap::from([("g".to_string(), vec!["s".to_string()])]),
+            ..stack(&[("a", true), ("b", true), ("c", true)])
+        };
+        let mut out = Vec::new();
+
+        run(&stack, &path, "s", true, &mut |v| out.push(v)).unwrap();
+        set(&mut stack.analysis, "check s", "2");
+        run(&stack, &path, "s", true, &mut |v| out.push(v)).unwrap();
+        run(&stack, &path, "s", true, &mut |v| out.push(v)).unwrap();
+
+        assert_eq!(stack.executed.borrow()[1..], [["a"]]);
+        assert_eq!(out[2]["reasons"]["plain:check"], 1);
+        assert_eq!(out[4]["stale"], 0);
+    }
+
+    /// Watching costs the whole run something, so a unit that produced no result the last time
+    /// (a helper, a test the task leaves out) does not ask for it.
+    #[test]
+    fn a_unit_that_never_runs_does_not_make_the_run_a_watched_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut stack = FakeStack {
+            analysis: watching(),
+            uses: ["a", "b", "helper"]
+                .iter()
+                .map(|unit| (unit.to_string(), Vec::new()))
+                .collect(),
+            ..stack(&[("a", true), ("b", true)])
+        };
+        let go = |stack: &FakeStack| run(stack, &path, "s", true, &mut |_| {}).unwrap();
+
+        go(&stack);
+        stack.analysis.set("helper", "reach", "h2");
+        go(&stack);
+        // It starts producing results. The first one nobody watched, so it is not remembered,
+        // and the next run watches.
+        stack.outcomes.insert("helper".to_string(), true);
+        stack.analysis.set("helper", "reach", "h3");
+        go(&stack);
+        go(&stack);
+        go(&stack);
+
+        let none: [&str; 0] = [];
+        assert_eq!(
+            stack.executed.borrow()[1..],
+            [["helper"], ["helper"], ["helper"]]
+        );
+        assert_eq!(stack.watched.borrow()[0], ["a", "b", "helper"]);
+        assert_eq!(stack.watched.borrow()[1], none);
+        assert_eq!(stack.watched.borrow()[2], none);
+        assert_eq!(stack.watched.borrow()[3], ["helper"]);
     }
 
     #[test]

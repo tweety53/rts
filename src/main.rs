@@ -17,6 +17,7 @@ mod stack;
 mod state;
 mod watch;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs;
@@ -216,6 +217,7 @@ fn execute(stack: &dyn Stack, command: Command) -> Result<i32> {
                     state,
                     &scope(&store),
                     &results,
+                    &HashMap::new(),
                     asked.as_ref(),
                     complete,
                 )

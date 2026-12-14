@@ -312,7 +312,12 @@ impl Analysis for Model {
     }
 
     /// What the tests touched while running, as it is now.
-    fn observed(&self, _unit: &str, inputs: &[String]) -> Result<Components> {
+    fn observed(
+        &self,
+        _unit: &str,
+        inputs: &[String],
+        _shared: &[&[String]],
+    ) -> Result<Components> {
         let mut files = Digest::new();
         let mut environment = Digest::new();
         let mut programs = Digest::new();
@@ -461,7 +466,7 @@ mod tests {
         /// The observed parts of package `d` for these inputs, as they are now.
         fn observed(&self, inputs: &[&str]) -> Components {
             let inputs: Vec<String> = inputs.iter().map(|i| i.to_string()).collect();
-            self.model().observed(&unit("d"), &inputs).unwrap()
+            self.model().observed(&unit("d"), &inputs, &[]).unwrap()
         }
     }
 

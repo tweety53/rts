@@ -5,6 +5,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use super::windows;
 use crate::scratch::Scratch;
 
 /// Narrows one test task to the patterns in a file, without touching the project's build files.
@@ -17,24 +18,61 @@ use crate::scratch::Scratch;
 /// not while Gradle configures the build: what Gradle reads then becomes an input of its
 /// configuration cache, and every new selection would configure the build again.
 ///
-/// The task's JVMs also get one extra argument when asked: that is how a run is watched.
+/// When the run is watched, the same build also compiles the agent and the listeners from the
+/// sources laid out in the module's build directory (see `windows`), and starts the task's JVMs
+/// with them. The agent's bytecode library goes into a corner of the agent's jar that only the
+/// agent reads, so the tests' own class path stays as it is. Everything the script reads here
+/// has the same value in every run, for the configuration cache's sake again.
 ///
-/// `@INCLUDE@` stands for the environment variable below, `@TASK@` and `@JVM_ARG@` for the Gradle
-/// properties.
+/// `@INCLUDE@` stands for the environment variable below, `@TASK@` and `@WATCH@` for the Gradle
+/// properties, `@HOME@` for the directory under `build`, `@LIBRARY@` for the bytecode library.
 const INIT_SCRIPT: &str = r#"
 gradle.projectsEvaluated {
-    gradle.rootProject.allprojects { project ->
-        project.tasks.withType(Test).configureEach { task ->
-            if (task.path != project.providers.gradleProperty('@TASK@').orNull) return
-            task.filter.failOnNoMatchingTests = false
-            task.outputs.upToDateWhen { false }
-            task.outputs.cacheIf { false }
-            def jvmArg = project.providers.gradleProperty('@JVM_ARG@').orNull
-            if (jvmArg != null) task.jvmArgs(jvmArg)
-            task.doFirst { started ->
-                started.setTestNameIncludePatterns(new File(System.getenv('@INCLUDE@')).readLines().findAll { line -> line })
-            }
+    def path = gradle.rootProject.providers.gradleProperty('@TASK@').orNull
+    if (path == null) return
+    def project = gradle.rootProject.findProject(path.substring(0, path.lastIndexOf(':')) ?: ':')
+    if (project == null) return
+    def watch = null
+    if (project.providers.gradleProperty('@WATCH@').orNull != null) {
+        project.pluginManager.apply('java-base')
+        def home = project.layout.buildDirectory.dir('@HOME@')
+        def library = project.configurations.detachedConfiguration(project.dependencies.create('@LIBRARY@'))
+        def tests = project.objects.fileCollection()
+        def agentClasses = project.tasks.register('rtsWatchAgentClasses', JavaCompile) {
+            source = project.fileTree(home.map { it.dir('src/agent') })
+            classpath = library
+            destinationDirectory = home.map { it.dir('classes/agent') }
         }
+        def agent = project.tasks.register('rtsWatchAgent', Jar) {
+            archiveFileName = 'rtswatch.jar'
+            destinationDirectory = home
+            manifest { attributes('Premain-Class': 'rtswatch.Agent') }
+            from(agentClasses) { exclude 'rtswatch/impl/**' }
+            from(agentClasses) { include 'rtswatch/impl/**'; into 'isolated' }
+            from(project.provider { project.zipTree(library.singleFile) }) { include 'org/objectweb/asm/**'; into 'isolated' }
+        }
+        def hooks = project.tasks.register('rtsWatchHooks', JavaCompile) {
+            source = project.fileTree(home.map { it.dir('src/hooks') }).matching {
+                exclude { it.name == 'JUnitWindows.java' && !tests.any { jar -> jar.name.startsWith('junit-platform-launcher-') } }
+                exclude { it.name == 'SpringWindows.java' && !tests.any { jar -> jar.name.startsWith('spring-test-') } }
+            }
+            classpath = tests + project.files(agentClasses.flatMap { it.destinationDirectory })
+            destinationDirectory = home.map { it.dir('classes/hooks') }
+        }
+        watch = [home: home.get(), agent: agent, hooks: hooks, tests: tests]
+    }
+    project.tasks.withType(Test).matching { it.path == path }.configureEach { task ->
+        task.filter.failOnNoMatchingTests = false
+        task.outputs.upToDateWhen { false }
+        task.outputs.cacheIf { false }
+        task.doFirst { started ->
+            started.setTestNameIncludePatterns(new File(System.getenv('@INCLUDE@')).readLines().findAll { line -> line })
+        }
+        if (watch == null) return
+        watch.tests.from(task.classpath)
+        task.dependsOn(watch.agent, watch.hooks)
+        task.jvmArgs("-javaagent:${watch.home.file('rtswatch.jar').asFile}=${watch.home.file('options.txt').asFile}")
+        task.classpath = task.classpath + project.files(watch.hooks.flatMap { it.destinationDirectory }, watch.home.dir('src/services'))
     }
 }
 "#;
@@ -43,18 +81,22 @@ gradle.projectsEvaluated {
 const INCLUDE_ENV: &str = "RTS_INCLUDE";
 /// Gradle property naming the one task the patterns apply to.
 const TASK_PROPERTY: &str = "rts.task";
-/// Gradle property holding one more argument for the task's JVMs.
-const JVM_ARG_PROPERTY: &str = "rts.jvmArg";
+/// Gradle property that is set when the run is watched.
+const WATCH_PROPERTY: &str = "rts.watch";
+/// The bytecode library the agent rewrites classes with.
+const LIBRARY: &str = "org.ow2.asm:asm:9.11.1";
 
 fn init_script() -> String {
     INIT_SCRIPT
         .replace("@INCLUDE@", INCLUDE_ENV)
         .replace("@TASK@", TASK_PROPERTY)
-        .replace("@JVM_ARG@", JVM_ARG_PROPERTY)
+        .replace("@WATCH@", WATCH_PROPERTY)
+        .replace("@HOME@", windows::HOME)
+        .replace("@LIBRARY@", LIBRARY)
 }
 
 /// The arguments that run `task` narrowed to the patterns the environment names.
-fn test_args(task: &str, init: &Path, jvm_arg: Option<&str>) -> Vec<String> {
+fn test_args(task: &str, init: &Path, watch: bool) -> Vec<String> {
     let mut args = vec![
         "-I".to_string(),
         init.to_string_lossy().into_owned(),
@@ -62,7 +104,9 @@ fn test_args(task: &str, init: &Path, jvm_arg: Option<&str>) -> Vec<String> {
         format!("-P{TASK_PROPERTY}={task}"),
         "--console=plain".to_string(),
     ];
-    args.extend(jvm_arg.map(|arg| format!("-P{JVM_ARG_PROPERTY}={arg}")));
+    if watch {
+        args.push(format!("-P{WATCH_PROPERTY}=true"));
+    }
     args
 }
 
@@ -84,18 +128,13 @@ impl Gradle<'_> {
         )
     }
 
-    /// Runs the task with only the tests matching `filter` (one pattern per line), its JVMs
-    /// started with `jvm_arg` too. Returns Gradle's exit code.
-    pub fn test(
-        &self,
-        task: &str,
-        filter: &str,
-        jvm_arg: Option<&str>,
-        scratch: &Scratch,
-    ) -> Result<i32> {
+    /// Runs the task with only the tests matching `filter` (one pattern per line), watched if
+    /// asked: `windows::prepare` must have laid out the module's build directory then. Returns
+    /// Gradle's exit code.
+    pub fn test(&self, task: &str, filter: &str, watch: bool, scratch: &Scratch) -> Result<i32> {
         let include = scratch.write("include.txt", filter)?;
         let init = scratch.write("init.gradle", &init_script())?;
-        let args = test_args(task, &init, jvm_arg);
+        let args = test_args(task, &init, watch);
         self.invoke(
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
             Some(&include),
@@ -147,9 +186,9 @@ mod tests {
     #[test]
     fn the_init_script_reads_what_the_command_line_and_the_environment_set() {
         let script = init_script();
-        let args = test_args(":app:test", Path::new("/t/init.gradle"), Some("-Xlog:x"));
+        let args = test_args(":app:test", Path::new("/t/init.gradle"), true);
 
-        for (property, value) in [(TASK_PROPERTY, ":app:test"), (JVM_ARG_PROPERTY, "-Xlog:x")] {
+        for (property, value) in [(TASK_PROPERTY, ":app:test"), (WATCH_PROPERTY, "true")] {
             assert!(
                 script.contains(&format!("gradleProperty('{property}')")),
                 "{property}"
@@ -162,8 +201,22 @@ mod tests {
         assert!(script.contains(&format!("System.getenv('{INCLUDE_ENV}')")));
         assert!(!script.contains('@'));
 
-        let plain = test_args(":app:test", Path::new("/i"), None);
-        assert!(!plain.iter().any(|a| a.contains(JVM_ARG_PROPERTY)));
+        let plain = test_args(":app:test", Path::new("/i"), false);
+        assert!(!plain.iter().any(|a| a.contains(WATCH_PROPERTY)));
+    }
+
+    /// The agent and its options are where `windows::prepare` puts them, and nothing the
+    /// script reads while Gradle configures the build differs from one run to the next.
+    #[test]
+    fn a_watched_run_finds_everything_at_fixed_places_in_the_build_directory() {
+        let script = init_script();
+
+        assert!(script.contains(&format!("buildDirectory.dir('{}')", windows::HOME)));
+        for place in ["src/agent", "src/hooks", "src/services", "options.txt"] {
+            assert!(script.contains(place), "{place}");
+        }
+        assert!(script.contains("org.ow2.asm:asm:"));
+        assert_eq!(script.matches("System.getenv").count(), 1);
     }
 
     /// The selection must not be read while Gradle configures the build, or every new selection
@@ -175,7 +228,7 @@ mod tests {
 
         assert!(script.find("System.getenv").unwrap() > start);
         assert!(
-            !test_args(":app:test", Path::new("/i"), None)
+            !test_args(":app:test", Path::new("/i"), false)
                 .iter()
                 .any(|a| a.contains("include"))
         );

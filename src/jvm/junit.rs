@@ -38,6 +38,7 @@ pub fn read(dir: &Path, since: Option<SystemTime>) -> Result<HashMap<String, Uni
             passed: true,
             seconds: 0.0,
             inputs: None,
+            shared: Vec::new(),
         });
         total.passed &= result.passed;
         total.seconds += result.seconds;
@@ -69,6 +70,7 @@ fn parse(text: &str) -> Result<(String, UnitResult)> {
             .and_then(|t| t.parse().ok())
             .unwrap_or(0.0),
         inputs: None,
+        shared: Vec::new(),
     };
     Ok((top_level, result))
 }
@@ -118,6 +120,7 @@ mod tests {
                 passed: false,
                 seconds: 3.0,
                 inputs: None,
+                shared: Vec::new(),
             }
         );
         assert!(results["app.BarTest"].passed);

@@ -8,7 +8,7 @@ output are the same for every language stack.
 
 | Stack | Unit | Inputs come from | Runs with | Details |
 |-------|------|------------------|-----------|---------|
-| `jvm` | top-level test class | compiled bytecode | a Gradle test task | [docs/jvm.md](docs/jvm.md) |
+| `jvm` | top-level test class | compiled bytecode, plus the methods a full-application test is seen to run | a Gradle test task | [docs/jvm.md](docs/jvm.md) |
 | `go` | package with tests | `go list`, plus what each run is seen to touch | `go test` | [docs/go.md](docs/go.md) |
 
 ## Install
@@ -41,6 +41,6 @@ and `--scope TEXT` (keeps test tasks apart; each stack has a default).
 
 ## More
 
-- [docs/concepts.md](docs/concepts.md): keys, the state file, the output format, derived and observed inputs.
+- [docs/concepts.md](docs/concepts.md): keys, the state file, the output format, derived, observed and shared inputs.
 - [docs/jvm.md](docs/jvm.md) and [docs/go.md](docs/go.md): each stack's options, rules and limits.
 - [docs/adding-a-stack.md](docs/adding-a-stack.md): what a new stack implements.

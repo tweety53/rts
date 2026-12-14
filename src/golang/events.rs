@@ -52,6 +52,7 @@ pub fn read(
                         passed,
                         seconds: event.elapsed,
                         inputs: None,
+                        shared: Vec::new(),
                     },
                 );
             }
@@ -94,6 +95,7 @@ warning: something from the toolchain
                 passed: true,
                 seconds: 0.21,
                 inputs: None,
+                shared: Vec::new(),
             }
         );
         assert!(!results["m/b"].passed);

@@ -2,16 +2,17 @@
 //!
 //! A unit is a top-level test class, named as Gradle names it (`com.acme.FooTest`). Its
 //! dependencies come from compiled bytecode; see `model` for the rules. A test class that
-//! starts the whole application is also watched running: see `classload`.
+//! starts the whole application is also watched running: see `windows`.
 
 mod classfile;
-mod classload;
 mod gradle;
 mod junit;
+mod members;
 mod model;
+mod settings;
+mod windows;
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -21,7 +22,7 @@ use clap::Args;
 use crate::scratch::Scratch;
 use crate::stack::{Analysis, Execution, Stack, UnitResult};
 use gradle::Gradle;
-use model::{Layout, Model};
+use model::{Layout, Model, SourceSet};
 
 #[derive(Args)]
 pub struct Target {
@@ -74,37 +75,14 @@ impl Jvm {
         }
     }
 
-    /// One Gradle invocation of the task, narrowed to these units. Gradle clears the task's
-    /// reports when it starts, so they are read before the next one.
-    fn round(
-        &self,
-        units: &[String],
-        jvm_arg: Option<&str>,
-        scratch: &Scratch,
-        execution: &mut Execution,
-    ) -> Result<()> {
-        let task = self.task()?;
-        let (_, task_name) = gradle::split_task(task)?;
-        let filter: String = units
-            .iter()
-            .flat_map(|u| self.filter_lines(u))
-            .map(|line| line + "\n")
-            .collect();
-        let started = SystemTime::now();
-        let exit = self.gradle().test(task, &filter, jvm_arg, scratch)?;
-        let reports = self
-            .layout
-            .module
-            .join("build/test-results")
-            .join(task_name);
-        execution
-            .results
-            .extend(junit::read(&reports, Some(started))?);
-        execution.complete &= exit == 0;
-        if execution.exit == 0 {
-            execution.exit = exit;
-        }
-        Ok(())
+    /// The directories of the module's main classes: the ones a watched run reports on.
+    fn main_class_dirs(&self) -> Vec<PathBuf> {
+        self.layout
+            .class_dirs()
+            .into_iter()
+            .filter(|(set, _)| *set == SourceSet::Main)
+            .map(|(_, dir)| dir)
+            .collect()
     }
 }
 
@@ -126,38 +104,55 @@ impl Stack for Jvm {
         Ok(Box::new(Model::load(self.layout.clone())?))
     }
 
+    /// One Gradle invocation of the task, narrowed to these units. When some are watched, the
+    /// whole invocation is: every test class of a JVM gets its own windows, so the others
+    /// running beside them takes nothing away.
     fn execute(&self, units: &[String], watch: &HashSet<String>) -> Result<Execution> {
-        let (watched, plain): (Vec<String>, Vec<String>) =
-            units.iter().cloned().partition(|u| watch.contains(u));
-        let scratch = Scratch::new()?;
-        let mut execution = Execution {
-            exit: 0,
-            complete: true,
-            results: HashMap::new(),
-        };
-        if !plain.is_empty() {
-            self.round(&plain, None, &scratch, &mut execution)?;
+        let task = self.task()?;
+        let (_, task_name) = gradle::split_task(task)?;
+        let home = self.layout.module.join("build").join(windows::HOME);
+        if !watch.is_empty() {
+            let dirs = self.main_class_dirs();
+            let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+            windows::prepare(&home, &dirs)?;
         }
-        if !watched.is_empty() {
-            // In JVMs of their own: a JVM loads a class once, so a class some other test had
-            // already loaded would be missing from what these were seen to load.
-            let logs = scratch.path().join("loaded");
-            fs::create_dir_all(&logs).with_context(|| format!("creating {}", logs.display()))?;
-            let jvm_arg = classload::jvm_arg(&logs);
-            self.round(&watched, Some(&jvm_arg), &scratch, &mut execution)?;
-            // They ran together, so what was loaded cannot be told apart between them: each
-            // is taken to have used all of it. Every one of them loads at least itself, so
-            // an empty list means the log is unusable, and nothing is vouched for.
-            let loaded: Vec<String> = classload::project_classes(&logs, &self.layout.root)?
-                .iter()
-                .map(|class| format!("{} {class}", classload::CLASS))
-                .collect();
-            if !loaded.is_empty() {
-                for unit in &watched {
-                    if let Some(result) = execution.results.get_mut(unit) {
-                        result.inputs = Some(loaded.clone());
+        let filter: String = units
+            .iter()
+            .flat_map(|u| self.filter_lines(u))
+            .map(|line| line + "\n")
+            .collect();
+        let scratch = Scratch::new()?;
+        let started = SystemTime::now();
+        let exit = self
+            .gradle()
+            .test(task, &filter, !watch.is_empty(), &scratch)?;
+        // Gradle clears the task's reports when it starts, so these are this run's.
+        let reports = self
+            .layout
+            .module
+            .join("build/test-results")
+            .join(task_name);
+        let mut execution = Execution {
+            exit,
+            complete: exit == 0,
+            results: junit::read(&reports, Some(started))?,
+            shared: HashMap::new(),
+        };
+        if !watch.is_empty() {
+            let mut seen = windows::read(&home.join("windows"))?;
+            for unit in watch {
+                let (Some(result), Some((inputs, starts))) =
+                    (execution.results.get_mut(unit), seen.classes.remove(unit))
+                else {
+                    continue;
+                };
+                for start in &starts {
+                    if let Some(methods) = seen.starts.get(start) {
+                        execution.shared.insert(start.clone(), methods.clone());
                     }
                 }
+                result.inputs = Some(inputs);
+                result.shared = starts;
             }
         }
         Ok(execution)

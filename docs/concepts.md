@@ -31,7 +31,7 @@ One JSON object per step, with the same fields for every stack. `run` prefixes i
 `rts: ` because the build tool's output shares the stream.
 
 ```json
-{"stack":"jvm","units":800,"stale":200,"expected_to_run":40,"kinds":{"boot":8,"pure":30,"slice":2},"reasons":{"boot:loaded":8,"pure:reach":28,"pure:new":2,"slice:reach":2}}
+{"stack":"jvm","units":800,"stale":200,"expected_to_run":40,"kinds":{"boot":8,"pure":30,"slice":2},"reasons":{"boot:executed":8,"pure:reach":28,"pure:new":2,"slice:reach":2}}
 {"stack":"jvm","green":39,"failing":["com.acme.FooTest"],"absent":0,"no_result":160,"seconds":34.5,"exit":1}
 ```
 
@@ -61,8 +61,15 @@ Runs in several worktrees can use the file at the same time:
   or the new one, never half of one.
 - Two worktrees can still run the same stale unit at the same time; both results are recorded.
 
-A stack that learns inputs by running (next section) also keeps, per unit, the list of inputs the
-last green runs used: one list for each of the last four versions of the unit's code.
+A stack that learns inputs by running (next section) also keeps, per unit, what its last four
+differing green runs used. Each stands for itself: the unit is up to date when its own code and
+everything one of those runs used are unchanged. So a run in another worktree, or a commit
+later, that saw the unit use something else does not undo the earlier one, and going back needs
+no run.
+
+Inputs that several units share are kept once, beside the units, with the checks passed under
+them. The units of a project use the same inputs by the thousand, so the file holds the text of
+each input once (`strings`) and the lists are numbers into that table.
 
 ## Derived and observed inputs
 
@@ -79,5 +86,34 @@ A stack can find a unit's inputs in two ways, and may use both:
 `Analysis::observes` says per unit which of the two applies. An observed unit is remembered only
 by `run`: `record` cannot know what it used, and `seed` leaves it out.
 
+A unit that produced no result the last time it was asked for (a helper, a test the task
+excludes) is asked again without being watched, so it does not make every run a watched one. If
+it does produce a result one day, it is watched on the run after.
+
 Observation is sound for the same reason as in any build cache: with the code and every input
 read so far unchanged, the unit reads the same next input.
+
+## Shared inputs and their check
+
+Some inputs are set up once and used by many units: a started application that a dozen test
+classes share. A stack can report them apart from a unit's own inputs (`UnitResult::shared`,
+`Execution::shared`); they are stored once and passed to `Analysis::observed` with the unit's
+own.
+
+Part of what is shared matters to every user alike only in one way: whether the set-up still
+works. `Analysis::shared_check` names that part and hashes it. When the hash is one no unit has
+passed under, a single unit using the shared inputs is selected, with the check's name as its
+reason. A passing run records the check, so going back to an earlier state selects nothing. If
+the selected unit fails, it is selected again until it passes; the other users are not run in
+the meantime.
+
+Two rules keep that to one unit, and keep it honest:
+
+- Shared inputs get a new id when their content changes, and only the units that ran again
+  carry the new one. When a unit whose own code (its derived components) is unchanged runs
+  again and shares one id where it shared one before, the new id joins the **line** of the old
+  one: the same thing, as found at different times. One unit checks for a whole line, and a
+  passing unit vouches for every id on the lines of what it shared.
+- A stale unit does the checking for what it shared only when its own code is unchanged. One
+  whose own code changed may set up something else than it did, so another user is selected
+  beside it.

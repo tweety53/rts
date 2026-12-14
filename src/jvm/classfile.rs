@@ -21,6 +21,8 @@ pub struct ClassFile {
     pub supers: Vec<String>,
     /// The class calls `Class.getResource*` or `ClassLoader.getResource*`.
     pub loads_resources: bool,
+    /// An anonymous or local class: declared inside a method.
+    pub inside_a_method: bool,
 }
 
 const RESOURCE_METHODS: [&str; 5] = [
@@ -39,13 +41,17 @@ enum Const {
     Other,
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
+        Reader { bytes, pos: 0 }
+    }
+
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(n).filter(|&e| e <= self.bytes.len());
         let Some(end) = end else {
             bail!("truncated class file at byte {}", self.pos)
@@ -55,16 +61,16 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
-    fn u8(&mut self) -> Result<u8> {
+    pub(super) fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
 
-    fn u16(&mut self) -> Result<u16> {
+    pub(super) fn u16(&mut self) -> Result<u16> {
         let b = self.take(2)?;
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
 
-    fn u32(&mut self) -> Result<u32> {
+    pub(super) fn u32(&mut self) -> Result<u32> {
         let b = self.take(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
@@ -137,12 +143,15 @@ pub fn parse(bytes: &[u8]) -> Result<ClassFile> {
         }
     }
     let mut annotations = Vec::new();
+    let mut inside_a_method = false;
     for _ in 0..r.u16()? {
         let attribute = utf8(&pool, r.u16()?)?;
         let len = r.u32()? as usize;
         let body = r.take(len)?;
-        if attribute == "RuntimeVisibleAnnotations" {
-            annotations = class_annotations(body, &pool)?;
+        match attribute {
+            "RuntimeVisibleAnnotations" => annotations = class_annotations(body, &pool)?,
+            "EnclosingMethod" => inside_a_method = true,
+            _ => {}
         }
     }
     Ok(ClassFile {
@@ -152,6 +161,7 @@ pub fn parse(bytes: &[u8]) -> Result<ClassFile> {
         annotations,
         supers,
         loads_resources,
+        inside_a_method,
     })
 }
 
@@ -294,6 +304,7 @@ pub mod testkit {
         annotations: Vec<String>,
         interfaces: Vec<String>,
         calls: Vec<(String, String)>,
+        inside_a_method: bool,
     }
 
     pub fn class(name: &str) -> ClassSpec {
@@ -328,6 +339,12 @@ pub mod testkit {
 
         pub fn calls(mut self, owner: &str, method: &str) -> Self {
             self.calls.push((owner.to_string(), method.to_string()));
+            self
+        }
+
+        /// An anonymous or local class: declared inside a method of another class.
+        pub fn inside_a_method(mut self) -> Self {
+            self.inside_a_method = true;
             self
         }
 
@@ -376,6 +393,7 @@ pub mod testkit {
                 push16(&mut annotations, 0);
             }
             let annotations_name = pool.utf8("RuntimeVisibleAnnotations");
+            let enclosing_name = pool.utf8("EnclosingMethod");
 
             let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
             push16(&mut out, pool.next);
@@ -395,13 +413,21 @@ pub mod testkit {
             push16(&mut out, 1);
             push16(&mut out, deprecated);
             out.extend(0u32.to_be_bytes());
-            if self.annotations.is_empty() {
-                push16(&mut out, 0);
-            } else {
-                push16(&mut out, 1);
+            let has_annotations = !self.annotations.is_empty();
+            push16(
+                &mut out,
+                u16::from(has_annotations) + u16::from(self.inside_a_method),
+            );
+            if has_annotations {
                 push16(&mut out, annotations_name);
                 out.extend((annotations.len() as u32).to_be_bytes());
                 out.extend(annotations);
+            }
+            if self.inside_a_method {
+                push16(&mut out, enclosing_name);
+                out.extend(4u32.to_be_bytes());
+                push16(&mut out, object);
+                push16(&mut out, 0);
             }
             out
         }
@@ -514,6 +540,15 @@ mod tests {
         assert!(c.loads_resources);
         let c = parse(&class("a/T").calls("java/lang/Class", "getName").bytes()).unwrap();
         assert!(!c.loads_resources);
+    }
+
+    #[test]
+    fn tells_a_class_declared_inside_a_method() {
+        let spec = class("a/T$run$1").annotated(&["a/Anno"]);
+        assert!(!parse(&spec.bytes()).unwrap().inside_a_method);
+        let c = parse(&spec.inside_a_method().bytes()).unwrap();
+        assert!(c.inside_a_method);
+        assert_eq!(c.annotations, ["a/Anno"]);
     }
 
     #[test]

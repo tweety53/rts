@@ -40,9 +40,23 @@ pub trait Analysis {
         false
     }
 
-    /// Hashes of the current values of inputs a run saw the unit use.
-    fn observed(&self, _unit: &str, _inputs: &[String]) -> Result<Components> {
+    /// Hashes of the current values of inputs a run saw the unit use. `shared` holds the inputs
+    /// behind each of `UnitResult::shared`, in that order.
+    fn observed(
+        &self,
+        _unit: &str,
+        _inputs: &[String],
+        _shared: &[&[String]],
+    ) -> Result<Components> {
         Ok(Components::new())
+    }
+
+    /// For inputs that several units share: a name and a hash of what it is enough for one of
+    /// them to check again. When the hash is one no unit has passed under, a single unit that
+    /// shares the inputs is re-run, whatever its own key says, and the name is the reason
+    /// reported. `None` when there is nothing of the kind.
+    fn shared_check(&self, _inputs: &[String]) -> Result<Option<(&'static str, String)>> {
+        Ok(None)
     }
 
     /// Stack-specific details about a unit, for `analyze --units`.
@@ -68,6 +82,10 @@ pub struct UnitResult {
     /// What the run saw the unit use, in the stack's own notation. `None` when the unit is not
     /// an observed one, or the run left no record for it.
     pub inputs: Option<Vec<String>>,
+    /// Ids of inputs the unit used that other units used as well: something set up once and
+    /// used by many, like a started application. `Execution::shared` holds what is behind
+    /// each id, so that it is stored once and not with every unit.
+    pub shared: Vec<String>,
 }
 
 /// What came out of running a set of units.
@@ -77,6 +95,8 @@ pub struct Execution {
     /// The tool finished normally, so a unit without a result is one it never runs.
     pub complete: bool,
     pub results: HashMap<String, UnitResult>,
+    /// The inputs behind every id in the results' `shared` lists.
+    pub shared: HashMap<String, Vec<String>>,
 }
 
 /// A language stack: how to build, analyze, run and read results there.
@@ -125,6 +145,8 @@ pub mod testkit {
         pub world: Option<HashMap<String, String>>,
         /// Units that are not observed even then.
         pub derived_only: Vec<String>,
+        /// Shared inputs have a check: the current values of `check <input>` in the world.
+        pub checking: bool,
     }
 
     impl FakeAnalysis {
@@ -167,13 +189,38 @@ pub mod testkit {
             self.world.is_some() && !self.derived_only.iter().any(|u| u == unit)
         }
 
-        fn observed(&self, _unit: &str, inputs: &[String]) -> Result<Components> {
+        fn observed(
+            &self,
+            _unit: &str,
+            inputs: &[String],
+            shared: &[&[String]],
+        ) -> Result<Components> {
+            let world = self.world.as_ref().unwrap();
+            let values = |inputs: &[String]| -> String {
+                let values: Vec<&str> = inputs
+                    .iter()
+                    .map(|i| world.get(i).map_or("-", String::as_str))
+                    .collect();
+                values.join(",")
+            };
+            let mut parts = Components::from([("inputs", values(inputs))]);
+            if !shared.is_empty() {
+                let groups: Vec<String> = shared.iter().map(|inputs| values(inputs)).collect();
+                parts.insert("shared", groups.join(";"));
+            }
+            Ok(parts)
+        }
+
+        fn shared_check(&self, inputs: &[String]) -> Result<Option<(&'static str, String)>> {
+            if !self.checking {
+                return Ok(None);
+            }
             let world = self.world.as_ref().unwrap();
             let values: Vec<&str> = inputs
                 .iter()
-                .map(|i| world.get(i).map_or("-", String::as_str))
+                .map(|i| world.get(&format!("check {i}")).map_or("-", String::as_str))
                 .collect();
-            Ok(Components::from([("inputs", values.join(","))]))
+            Ok(Some(("check", values.join(","))))
         }
     }
 
@@ -184,6 +231,10 @@ pub mod testkit {
         pub outcomes: HashMap<String, bool>,
         /// What a run sees each unit use, when the stack observes.
         pub uses: HashMap<String, Vec<String>>,
+        /// The ids of shared inputs a run sees each unit use.
+        pub shares: HashMap<String, Vec<String>>,
+        /// The inputs behind each of those ids.
+        pub shared: HashMap<String, Vec<String>>,
         pub prepare_exit: i32,
         /// The units of every `execute` call.
         pub executed: RefCell<Vec<Vec<String>>>,
@@ -221,7 +272,8 @@ pub mod testkit {
                         UnitResult {
                             passed: *self.outcomes.get(u)?,
                             seconds: 1.0,
-                            inputs: self.uses.get(u).cloned(),
+                            inputs: self.uses.get(u).filter(|_| watch.contains(u)).cloned(),
+                            shared: self.shares.get(u).cloned().unwrap_or_default(),
                         },
                     ))
                 })
@@ -231,6 +283,7 @@ pub mod testkit {
                 exit: failed as i32,
                 complete: !failed,
                 results,
+                shared: self.shared.clone(),
             })
         }
 

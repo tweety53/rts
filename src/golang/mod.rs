@@ -398,6 +398,7 @@ impl Stack for Go {
             exit,
             complete: exit == 0,
             results,
+            shared: HashMap::new(),
         })
     }
 

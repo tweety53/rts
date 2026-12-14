@@ -10,14 +10,16 @@ use std::rc::Rc;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::classfile::{self, is_word};
-use super::classload::CLASS;
+use super::classfile::{self, ClassFile, is_word};
+use super::members::{self, Members, Method};
+use super::settings;
+use super::windows::{self, Used};
 use crate::hash::{self, Digest, Hashes, walk};
 use crate::stack::{Analysis, Components};
 
 /// Part of every key. Bump the number when the rules below change, so results recorded under
 /// the old rules stop matching.
-const ID: &str = "jvm-3";
+const ID: &str = "jvm-4";
 
 /// Database migrations, relative to a resources directory (the Flyway default).
 const MIGRATIONS: &str = "db/migration";
@@ -64,9 +66,93 @@ const BOOT_CONFIGURATION: [&str; 2] = [
 /// their types does not get a class picked up by a framework.
 const LANGUAGE: [&str; 2] = ["java/", "kotlin/"];
 
+/// Annotations that describe the data of the class they sit on, to whoever handles an object of
+/// it. They do not make a framework pick the class up.
+const DATA_ANNOTATIONS: [&str; 7] = [
+    "com/fasterxml/jackson/",
+    "tools/jackson/",
+    "jakarta/validation/",
+    "io/swagger/",
+    "kotlinx/serialization/",
+    "org/jetbrains/annotations/",
+    "org/jspecify/",
+];
+
+/// Annotations that say what else belongs to the application of the class they are on, as a
+/// test class says which configuration it needs. They do not get that class picked up.
+const BRINGS_OTHERS: [&str; 1] = ["org/springframework/context/annotation/Import"];
+
+/// Annotations on a method, or on its parameters, that act where the method is called or the
+/// member is used: how a request reaches it, what is checked or opened around it, what is
+/// injected into it. A test that never runs the method is not touched by them.
+const LOCAL_ANNOTATIONS: [&str; 17] = [
+    "org/springframework/web/bind/annotation/",
+    "org/springframework/scheduling/annotation/Async",
+    "org/springframework/transaction/annotation/",
+    "org/springframework/security/access/",
+    "org/springframework/security/core/annotation/",
+    "org/springframework/data/",
+    "org/springframework/cache/annotation/",
+    "org/springframework/beans/factory/annotation/",
+    "org/springframework/validation/annotation/",
+    "org/springframework/format/annotation/",
+    "org/springframework/lang/",
+    "jakarta/persistence/",
+    "jakarta/inject/",
+    "jakarta/annotation/",
+    "org/hibernate/annotations/",
+    "io/micrometer/",
+    "jakarta/transaction/",
+];
+
+/// Among the local ones by their package, those that act on every request of the application.
+const HANDLES_FOR_ALL: [&str; 5] = [
+    "org/springframework/web/bind/annotation/ExceptionHandler",
+    "org/springframework/web/bind/annotation/InitBinder",
+    "org/springframework/web/bind/annotation/ModelAttribute",
+    "org/springframework/web/bind/annotation/ControllerAdvice",
+    "org/springframework/web/bind/annotation/RestControllerAdvice",
+];
+
+/// Annotations on a method that a framework calls when an object of some type turns up: a
+/// failure to answer for, an event. The type is named by the annotation or by what the method
+/// takes.
+const CALLED_FOR_AN_OBJECT: [&str; 3] = [
+    "org/springframework/web/bind/annotation/ExceptionHandler",
+    "org/springframework/context/event/EventListener",
+    "org/springframework/transaction/event/TransactionalEventListener",
+];
+
+/// Annotations on a method that a framework calls once, for the bean the method returns.
+const MAKES_A_BEAN: [&str; 2] = [
+    "org/springframework/context/annotation/Bean",
+    "org/springframework/context/annotation/Primary",
+];
+
+/// Annotations that make a class a bean and nothing more: it is there for whoever asks for it.
+const PLAIN_BEAN: &str = "org/springframework/stereotype/";
+
 /// Where files that a framework finds by convention live in a resources directory, besides its
 /// top level.
 const CONVENTION_DIR: &str = "META-INF/";
+
+/// The annotation that hands one setting to the class it is on: `@Value("${app.mail.from}")`.
+const ASKS_FOR_SETTING: &str = "org/springframework/beans/factory/annotation/Value";
+/// The annotation that hands a class every setting under a prefix.
+const BINDS_SETTINGS: &str = "org/springframework/boot/context/properties/ConfigurationProperties";
+/// First words of the settings the framework reads itself, whoever else asks for them.
+const FRAMEWORK_SETTINGS: [&str; 7] = [
+    "spring",
+    "server",
+    "management",
+    "logging",
+    "debug",
+    "trace",
+    "info",
+];
+/// A file a framework finds by convention is searched for the names of settings up to this
+/// size.
+const SEARCHED_BYTES: u64 = 256 * 1024;
 
 const BUILD_FILES: [&str; 7] = [
     "build.gradle.kts",
@@ -141,7 +227,7 @@ impl Layout {
         })
     }
 
-    fn class_dirs(&self) -> Vec<(SourceSet, PathBuf)> {
+    pub fn class_dirs(&self) -> Vec<(SourceSet, PathBuf)> {
         if let Some(target) = &self.target {
             let dir = self.module.join("build/classes/kotlin").join(target);
             return vec![
@@ -243,6 +329,8 @@ struct Class {
     annotations: Vec<String>,
     /// The superclass and declared interfaces.
     supers: Vec<String>,
+    /// An anonymous or local class.
+    inside_a_method: bool,
     reads_files: bool,
     unbounded: bool,
     testcontainers: bool,
@@ -250,12 +338,40 @@ struct Class {
     resource_words: BTreeSet<String>,
     /// Existing files and directories the class names in a string.
     literal_paths: BTreeSet<PathBuf>,
+    /// The members of a main class one by one, unless its file could not be read that far.
+    members: Option<Members>,
+}
+
+impl Class {
+    /// What other code and frameworks see of the class without running it. A class that could
+    /// not be taken apart counts as a whole.
+    fn outline(&self) -> &str {
+        self.members.as_ref().map_or(&self.hash, |m| &m.outline)
+    }
+
+    fn frame(&self) -> &str {
+        self.members.as_ref().map_or(&self.hash, |m| &m.frame)
+    }
+
+    fn initializers(&self) -> &str {
+        self.members
+            .as_ref()
+            .map_or(&self.hash, |m| &m.initializers)
+    }
+
+    fn method(&self, member: &str) -> Option<&Method> {
+        self.members.as_ref()?.methods.get(member)
+    }
 }
 
 struct Resource {
     /// `main/resources/a/b.json`.
     label: String,
     name: String,
+    path: PathBuf,
+    /// At the top of its resources directory or under `META-INF`, where frameworks look for
+    /// files without being told.
+    by_convention: bool,
     /// The entry directly under the resources directory that holds this file.
     top: PathBuf,
     migration: bool,
@@ -281,12 +397,28 @@ pub struct Model {
     all_main: String,
     spring_structure: String,
     wiring: String,
+    /// The beans that only wait to be used: how each is declared and constructed.
+    beans: String,
+    /// Class -> what comes with using it besides its own code: the classes below it that a
+    /// framework picks up, the methods that make a bean of it, the methods called for an object
+    /// of it.
+    around: HashMap<u32, String>,
+    /// The methods that only make a bean, as `class#method`: with the descriptor, and by name.
+    makers: HashSet<String>,
+    maker_names: HashSet<String>,
     migrations: String,
     ambient_resources: String,
     application_resources: String,
+    /// The two above for a test that starts the whole application: without the settings that
+    /// are told apart by key.
+    ambient_started: String,
+    application_rest: String,
+    /// Class -> the settings it, or a class below it, asks for by key, as they are set.
+    settings: HashMap<u32, String>,
     all_resources: String,
     sources: String,
     reach: RefCell<HashMap<String, Rc<BitSet>>>,
+    set_up: RefCell<HashMap<u32, String>>,
 }
 
 impl Model {
@@ -303,7 +435,9 @@ impl Model {
                     top: dir.join(rel.split('/').next().unwrap_or(&rel)),
                     migration: rel == MIGRATIONS || rel.starts_with(&format!("{MIGRATIONS}/")),
                     application: *main || !rel.contains('/') || rel.starts_with(CONVENTION_DIR),
+                    by_convention: !rel.contains('/') || rel.starts_with(CONVENTION_DIR),
                     hash: hashes.file(&path)?,
+                    path,
                 });
             }
         }
@@ -323,7 +457,14 @@ impl Model {
                     fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
                 let file = classfile::parse(&bytes)
                     .with_context(|| format!("parsing {}", path.display()))?;
-                parsed.insert(file.name.clone(), (file, set, hash::of_bytes(&bytes)));
+                let members = match set {
+                    SourceSet::Main => members::parse(&bytes).ok(),
+                    SourceSet::Test | SourceSet::Fixtures => None,
+                };
+                parsed.insert(
+                    file.name.clone(),
+                    (file, set, hash::of_bytes(&bytes), members),
+                );
             }
         }
         if parsed.is_empty() {
@@ -343,9 +484,13 @@ impl Model {
             .iter()
             .map(|(n, i)| (n.replace('/', "."), *i))
             .collect();
+        let settings_files = SettingsFiles::read(&resources);
+        let mut asks = Vec::with_capacity(parsed.len());
+
         let mut resolver = PathResolver::new(&layout, &resource_roots);
         let mut classes = Vec::with_capacity(parsed.len());
-        for (i, (name, (file, set, hash))) in parsed.into_iter().enumerate() {
+        for (i, (name, (file, set, hash, members))) in parsed.into_iter().enumerate() {
+            asks.push(settings_files.asked_by(&file, members.as_ref()));
             let mut edges: BTreeSet<u32> = file
                 .class_refs
                 .iter()
@@ -385,8 +530,10 @@ impl Model {
                     .any(|r| r.starts_with("org/testcontainers/")),
                 annotations: file.annotations,
                 supers: file.supers,
+                inside_a_method: file.inside_a_method,
                 resource_words,
                 literal_paths,
+                members,
             });
         }
 
@@ -410,14 +557,21 @@ impl Model {
         let mut named_resources: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         let (mut ambient, mut migrations, mut all_resources, mut application_resources) =
             (Digest::new(), Digest::new(), Digest::new(), Digest::new());
-        for r in &resources {
+        // The same two for a test that starts the whole application, where the settings files
+        // that can be taken apart count key by key.
+        let (mut ambient_started, mut application_rest) = (Digest::new(), Digest::new());
+        for (i, r) in resources.iter().enumerate() {
             if r.migration {
                 migrations.field(&r.label).field(&r.hash);
                 continue;
             }
+            let apart = settings_files.entries.contains_key(&i);
             all_resources.field(&r.label).field(&r.hash);
             if r.application {
                 application_resources.field(&r.label).field(&r.hash);
+                if !apart {
+                    application_rest.field(&r.label).field(&r.hash);
+                }
             }
             if named.contains(r.name.as_str()) {
                 named_resources
@@ -426,8 +580,12 @@ impl Model {
                     .push((r.label.clone(), r.hash.clone()));
             } else if !claimed.contains(r.top.as_path()) {
                 ambient.field(&r.label).field(&r.hash);
+                if !apart {
+                    ambient_started.field(&r.label).field(&r.hash);
+                }
             }
         }
+        let settings = settings_files.by_class(&resources, &classes, &asks, &mut application_rest);
 
         let mut build = Digest::new();
         let mut build_files: Vec<PathBuf> =
@@ -455,11 +613,98 @@ impl Model {
             sources.field(&hash);
         }
 
+        // What can act on every test of a started application without any of them calling it:
+        // a class a framework picks up, as it is declared, and a method a framework calls on
+        // its own. Code and members that act only where they are used are told apart per test
+        // (see `observed`).
+        //
+        // A bean that only waits to be used is told apart from those: it counts for the tests
+        // that run its code, for those that run code under a project type it stands under
+        // (`around`), and for one test to see that the application still starts (`beans`).
+        // The same goes for a method that only makes a bean, and for one called for an object
+        // of a project type.
         let mut wiring = Digest::new();
+        let mut beans = Digest::new();
+        let mut around: BTreeMap<u32, Digest> = BTreeMap::new();
+        let (mut makers, mut maker_names) = (HashSet::new(), HashSet::new());
         let mut outside = OutsideSupertypes::new(&classes);
         for (i, c) in classes.iter().enumerate() {
-            if c.annotations.iter().any(|a| marks(c.set, a)) || outside.has(i) {
-                wiring.field(&c.name).field(&c.hash);
+            let marking: Vec<&str> = acting(&classes, &c.annotations)
+                .into_iter()
+                .filter(|a| marks(c.set, a))
+                .collect();
+            // A class declared inside a method is made by the code around it, which whoever
+            // depends on that code runs; nothing finds it by its type.
+            if !marking.is_empty() || outside.has(i) && !c.inside_a_method {
+                let waits = c.set == SourceSet::Main
+                    && !outside.has(i)
+                    && marking
+                        .iter()
+                        .all(|a| a.starts_with(PLAIN_BEAN) || local(a))
+                    && set_up_keeps_to_itself(&classes, c);
+                if waits {
+                    beans
+                        .field(&c.name)
+                        .field(c.frame())
+                        .field(c.initializers());
+                } else {
+                    wiring.field(&c.name).field(match c.set {
+                        SourceSet::Main => c.frame(),
+                        SourceSet::Test | SourceSet::Fixtures => &c.hash,
+                    });
+                }
+                if c.set == SourceSet::Main {
+                    for above in above(&classes, i) {
+                        around
+                            .entry(above as u32)
+                            .or_insert_with(Digest::new)
+                            .field(&c.name)
+                            .field(c.frame());
+                    }
+                }
+            }
+            for (key, method) in c.members.iter().flat_map(|m| &m.methods) {
+                let hooks: Vec<&str> = acting(&classes, &method.annotation_types)
+                    .into_iter()
+                    .filter(|a| !local(a))
+                    .collect();
+                if hooks.is_empty() {
+                    continue;
+                }
+                // Two kinds of method a framework calls by itself act for some tests only.
+                let all = |known: &[&str]| hooks.iter().all(|a| known.contains(a));
+                let makes = all(&MAKES_A_BEAN) && keeps_to_itself(&classes, &c.name, method);
+                let users = if all(&CALLED_FOR_AN_OBJECT) {
+                    called_for(&classes, key, method)
+                } else if makes {
+                    made_by(&classes, key, method)
+                } else {
+                    None
+                };
+                let Some(users) = users else {
+                    wiring.field(&c.name).field(key).field(&method.shape);
+                    continue;
+                };
+                for class in users {
+                    around
+                        .entry(class as u32)
+                        .or_insert_with(Digest::new)
+                        .field(&c.name)
+                        .field(key)
+                        .field(&method.shape)
+                        .field(&method.body);
+                }
+                // Either can keep the application from starting.
+                beans
+                    .field(&c.name)
+                    .field(key)
+                    .field(&method.shape)
+                    .field(&method.body);
+                if makes {
+                    let name = key.split_once('(').map_or(key.as_str(), |(name, _)| name);
+                    makers.insert(format!("{}#{key}", c.name));
+                    maker_names.insert(format!("{}#{name}", c.name));
+                }
             }
         }
 
@@ -502,9 +747,19 @@ impl Model {
             all_main: all_main.finish(),
             spring_structure: spring_structure.finish(),
             wiring: wiring.finish(),
+            beans: beans.finish(),
+            makers,
+            maker_names,
+            around: around
+                .into_iter()
+                .map(|(class, digest)| (class, digest.finish()))
+                .collect(),
             migrations: migrations.finish(),
             ambient_resources: ambient.finish(),
             application_resources: application_resources.finish(),
+            ambient_started: ambient_started.finish(),
+            application_rest: application_rest.finish(),
+            settings,
             all_resources: all_resources.finish(),
             sources: sources.finish(),
             units: tests.iter().map(|t| t.replace('/', ".")).collect(),
@@ -515,6 +770,7 @@ impl Model {
             boot_configurations,
             named_resources,
             reach: RefCell::new(HashMap::new()),
+            set_up: RefCell::new(HashMap::new()),
         })
     }
 
@@ -587,6 +843,9 @@ impl Model {
 
     fn parts(&self, test: &str) -> Result<Components> {
         let kind = self.kind_of(test);
+        if kind == Kind::Boot {
+            return self.started_parts(test);
+        }
         let own = self.reach(test);
         let mut parts = Components::new();
         parts.insert("build", self.build.clone());
@@ -603,59 +862,229 @@ impl Model {
         }
 
         if kind != Kind::Pure || self.reads_files(test) {
-            let mut words: BTreeSet<&str> = BTreeSet::new();
-            let mut paths: BTreeSet<&Path> = BTreeSet::new();
-            for i in reach.iter() {
-                let c = &self.classes[i as usize];
-                words.extend(c.resource_words.iter().map(String::as_str));
-                paths.extend(c.literal_paths.iter().map(PathBuf::as_path));
-            }
-            parts.insert("ambient-resources", self.ambient_resources.clone());
-            let mut named = Digest::new();
-            for (label, hash) in words
-                .iter()
-                .filter_map(|w| self.named_resources.get(*w))
-                .flatten()
-            {
-                named.field(label).field(hash);
-            }
-            parts.insert("named-resources", named.finish());
-            let mut literal = Digest::new();
-            for path in paths {
-                literal
-                    .field(&self.layout.rel(path))
-                    .field(&self.hashes.path(path)?);
-            }
-            parts.insert("literal-paths", literal.finish());
+            self.resource_parts(&reach, &mut parts)?;
         }
 
         if reach.iter().any(|i| self.classes[i as usize].unbounded) {
-            let mut everything = Digest::new();
-            everything
-                .field(&self.all_main)
-                .field(&self.all_resources)
-                .field(&self.migrations)
-                .field(&self.sources);
-            parts.insert("unbounded", everything.finish());
+            parts.insert("unbounded", self.everything());
         }
-        if matches!(kind, Kind::Boot | Kind::Container) {
+        if kind == Kind::Container {
             parts.insert("migrations", self.migrations.clone());
         }
-        match kind {
-            // The whole application starts. Which classes it loads is seen when it runs (see
-            // `observed`); what is derived here is what can change the outcome without being
-            // loaded, or before anything was seen.
-            Kind::Boot => {
-                parts.insert("wiring", self.wiring.clone());
-                parts.insert("app-resources", self.application_resources.clone());
-            }
-            // Component scanning can pick up a class that appears or changes its annotations.
-            Kind::Slice => {
-                parts.insert("spring-structure", self.spring_structure.clone());
-            }
-            Kind::Pure | Kind::Container => {}
+        // Component scanning can pick up a class that appears or changes its annotations, and
+        // the framework reads its settings files whoever else names them.
+        if kind == Kind::Slice {
+            parts.insert("spring-structure", self.spring_structure.clone());
+            parts.insert("app-resources", self.application_resources.clone());
         }
         Ok(parts)
+    }
+
+    /// The parts of a test that starts the whole application, as far as they can be derived.
+    ///
+    /// Which of the application's code such a test runs is seen when it runs (see `observed`),
+    /// so nothing is derived from the main classes its bytecode could reach. Derived are its
+    /// own side, and what acts on every test of a started application.
+    fn started_parts(&self, test: &str) -> Result<Components> {
+        let mut side = BitSet::new(self.classes.len());
+        let mut named: BTreeSet<u32> = BTreeSet::new();
+        for i in self.reach(test).iter() {
+            let c = &self.classes[i as usize];
+            if c.set == SourceSet::Main {
+                continue;
+            }
+            side.insert(i);
+            named.extend(
+                c.edges
+                    .iter()
+                    .filter(|e| self.classes[**e as usize].set == SourceSet::Main),
+            );
+        }
+        let mut parts = Components::new();
+        parts.insert("build", self.build.clone());
+        parts.insert("reach", self.classes_hash(side.iter()));
+        // Test code can rely on how a class is declared without running any of it: a class
+        // literal in an annotation, a type it mocks.
+        let mut declared = Digest::new();
+        for i in named {
+            let c = &self.classes[i as usize];
+            declared.field(&c.name).field(c.outline());
+        }
+        parts.insert("declared", declared.finish());
+        self.resource_parts(&side, &mut parts)?;
+        // A setting counts where the class asking for it is used (see `observed`); the rest of
+        // the settings files, and every other file the application finds itself, count here.
+        parts.insert("ambient-resources", self.ambient_started.clone());
+        parts.insert("app-resources", self.application_rest.clone());
+        if side.iter().any(|i| self.classes[i as usize].unbounded) {
+            parts.insert("unbounded", self.everything());
+        }
+        parts.insert("migrations", self.migrations.clone());
+        parts.insert("wiring", self.wiring.clone());
+        Ok(parts)
+    }
+
+    /// The resource files the classes of `reach` can read.
+    fn resource_parts(&self, reach: &BitSet, parts: &mut Components) -> Result<()> {
+        let mut words: BTreeSet<&str> = BTreeSet::new();
+        let mut paths: BTreeSet<&Path> = BTreeSet::new();
+        for i in reach.iter() {
+            let c = &self.classes[i as usize];
+            words.extend(c.resource_words.iter().map(String::as_str));
+            paths.extend(c.literal_paths.iter().map(PathBuf::as_path));
+        }
+        parts.insert("ambient-resources", self.ambient_resources.clone());
+        let mut named = Digest::new();
+        for (label, hash) in words
+            .iter()
+            .filter_map(|w| self.named_resources.get(*w))
+            .flatten()
+        {
+            named.field(label).field(hash);
+        }
+        parts.insert("named-resources", named.finish());
+        let mut literal = Digest::new();
+        for path in paths {
+            literal
+                .field(&self.layout.rel(path))
+                .field(&self.hashes.path(path)?);
+        }
+        parts.insert("literal-paths", literal.finish());
+        Ok(())
+    }
+
+    /// Everything a test that can start a process or open a socket may read.
+    fn everything(&self) -> String {
+        let mut everything = Digest::new();
+        everything
+            .field(&self.all_main)
+            .field(&self.all_resources)
+            .field(&self.migrations)
+            .field(&self.sources);
+        everything.finish()
+    }
+
+    fn find(&self, name: &str) -> Option<u32> {
+        self.classes
+            .binary_search_by(|c| c.name.as_str().cmp(name))
+            .ok()
+            .map(|i| i as u32)
+    }
+
+    fn find_main(&self, name: &str) -> Option<u32> {
+        self.find(name)
+            .filter(|i| self.classes[*i as usize].set == SourceSet::Main)
+    }
+
+    fn set_up_keeps_to_itself(&self, class: &Class) -> bool {
+        set_up_keeps_to_itself(&self.classes, class)
+    }
+
+    /// Adds the classes to `inside`, with the main classes their fields are declared as, and
+    /// so on: what an object of them holds.
+    fn with_what_they_hold(&self, inside: &mut BTreeSet<u32>, mut queue: Vec<u32>) {
+        while let Some(class) = queue.pop() {
+            if inside.insert(class)
+                && let Some(members) = &self.classes[class as usize].members
+            {
+                queue.extend(self.named_in(members.field_types.iter().map(String::as_str)));
+            }
+        }
+    }
+
+    /// The main classes that descriptors and generic signatures name.
+    fn named_in<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> Vec<u32> {
+        let mut found = Vec::new();
+        for text in texts {
+            // A class is written `Lcom/acme/Foo;`, or `Lcom/acme/Foo<` before its arguments.
+            for (at, _) in text.match_indices('L') {
+                let name = text[at + 1..].split([';', '<']).next().unwrap_or("");
+                found.extend(self.find_main(name));
+            }
+        }
+        found
+    }
+
+    /// The method `member` of the class or, when it only inherits it, of the nearest project
+    /// class or interface above that declares it; with the class it was found in.
+    fn declaring(&self, class: u32, member: &str) -> Option<(u32, &Method)> {
+        let mut seen = HashSet::from([class]);
+        let mut queue = vec![class];
+        while let Some(i) = queue.pop() {
+            let c = &self.classes[i as usize];
+            if let Some(method) = c.method(member) {
+                return Some((i, method));
+            }
+            for above in c.supers.iter().filter_map(|name| self.find_main(name)) {
+                if seen.insert(above) {
+                    queue.push(above);
+                }
+            }
+        }
+        None
+    }
+
+    /// The settings the class, or a class below it, asks for by key, as they are set now.
+    fn settings_of(&self, class: u32) -> &str {
+        self.settings.get(&class).map_or("", String::as_str)
+    }
+
+    /// A hash of everything that sets a class up: its constructors and static initializer, and
+    /// the project code those lead to.
+    ///
+    /// A JVM sets a class up once, in whichever test first touches it, and every later test
+    /// works with the result without running that code. So the code counts for each test that
+    /// uses the class, whether or not it was seen running there.
+    fn set_up(&self, class: u32) -> String {
+        if let Some(hit) = self.set_up.borrow().get(&class) {
+            return hit.clone();
+        }
+        let mut seen: BTreeSet<(u32, &str)> = BTreeSet::new();
+        let mut queue: Vec<(u32, &str)> = match &self.classes[class as usize].members {
+            Some(members) => members
+                .methods
+                .iter()
+                .filter(|(_, method)| method.initializer)
+                .map(|(key, _)| (class, key.as_str()))
+                .collect(),
+            None => vec![(class, "")],
+        };
+        while let Some((i, key)) = queue.pop() {
+            if !seen.insert((i, key)) {
+                continue;
+            }
+            let Some(method) = self.classes[i as usize].method(key) else {
+                continue;
+            };
+            for (owner, name) in &method.refs {
+                let Some(owner) = self.find_main(owner) else {
+                    continue;
+                };
+                if name.contains('(') && self.classes[owner as usize].method(name).is_some() {
+                    queue.push((owner, name.as_str()));
+                }
+            }
+            // Naming a class is what sets it up the first time: its static initializer runs.
+            for named in method.classes.iter().filter_map(|n| self.find_main(n)) {
+                if let Some((key, _)) = self.classes[named as usize]
+                    .members
+                    .as_ref()
+                    .and_then(|m| m.methods.get_key_value("<clinit>()V"))
+                {
+                    queue.push((named, key.as_str()));
+                }
+            }
+        }
+        let mut out = Digest::new();
+        for (i, key) in seen {
+            let c = &self.classes[i as usize];
+            out.field(&c.name)
+                .field(key)
+                .field(c.method(key).map_or(&c.hash, |m| &m.body));
+        }
+        let out = out.finish();
+        self.set_up.borrow_mut().insert(class, out.clone());
+        out
     }
 
     fn classes_hash(&self, indexes: impl Iterator<Item = u32>) -> String {
@@ -710,26 +1139,215 @@ impl Analysis for Model {
         self.parts(&internal(unit))
     }
 
-    /// A full-context test is watched: no bytecode says which classes a started application
-    /// ends up loading.
+    /// A full-context test is watched: no bytecode says which of the application's code a
+    /// request sent into it ends up running.
     fn observes(&self, unit: &str) -> bool {
         self.kind_of(&internal(unit)) == Kind::Boot
     }
 
-    /// The classes the unit's JVM loaded, as they are now.
-    fn observed(&self, _unit: &str, inputs: &[String]) -> Result<Components> {
-        let mut loaded = Digest::new();
-        for name in inputs
-            .iter()
-            .filter_map(|input| input.strip_prefix(CLASS)?.strip_prefix(' '))
-        {
-            let hash = self
-                .classes
-                .binary_search_by(|c| c.name.as_str().cmp(name))
-                .map_or("-", |i| self.classes[i].hash.as_str());
-            loaded.field(name).field(hash);
+    /// What the unit was seen running, as it is now. `inputs` are the methods it ran itself;
+    /// each of `shared` holds the methods the start of an application it used ran.
+    ///
+    /// - `executed`: the code and the declaration of every method it ran.
+    /// - `classes`: for every class it ran a method of or read a field of, and the project
+    ///   classes above those, how the class is declared, what sets it up, and the settings it
+    ///   asks for by key.
+    /// - `named`: the declarations of methods without code that the code it ran calls, such as
+    ///   those of a repository interface.
+    /// - `start-code`: the code the application's start ran besides constructing objects, the
+    ///   constructors that act on another object of the project, and the settings of the classes
+    ///   that code is in.
+    fn observed(&self, _unit: &str, inputs: &[String], shared: &[&[String]]) -> Result<Components> {
+        let mut executed = Digest::new();
+        let mut inside: BTreeSet<u32> = BTreeSet::new();
+        let mut named: BTreeSet<(u32, &str)> = BTreeSet::new();
+        for input in inputs {
+            executed.field(input);
+            let (class, member, handed) = match windows::used(input) {
+                Some(Used::Method { class, member }) => (class, Some(member), false),
+                Some(Used::Handed { class, member }) => (class, Some(member), true),
+                Some(Used::Class(class)) => (class, None, false),
+                None => continue,
+            };
+            let Some(i) = self.find_main(class) else {
+                executed.field("-");
+                continue;
+            };
+            inside.insert(i);
+            let c = &self.classes[i as usize];
+            // The method may never have been entered, so nothing made what it takes: the
+            // framework would have, from how those classes and the ones they hold are declared.
+            if handed && let Some(member) = member {
+                let signature = c.method(member).map_or("", |m| m.signature.as_str());
+                self.with_what_they_hold(&mut inside, self.named_in([member, signature]));
+            }
+            match member.and_then(|member| c.method(member)) {
+                Some(method) => {
+                    executed.field(&method.body).field(&method.shape);
+                    for (owner, name) in &method.refs {
+                        let Some(owner) = self.find_main(owner) else {
+                            continue;
+                        };
+                        if name.contains('(') {
+                            named.insert((owner, name));
+                        } else {
+                            inside.insert(owner);
+                        }
+                    }
+                }
+                // The whole class was used, or the class cannot be taken apart; or the method
+                // is gone.
+                None if member.is_none() || c.members.is_none() => {
+                    executed.field(&c.hash);
+                }
+                None => {
+                    executed.field("-");
+                }
+            }
         }
-        Ok(Components::from([("loaded", loaded.finish())]))
+        // Whatever stands behind a method without code works from how the types its declaration
+        // names are declared: a row is read into a class that nobody may have made.
+        for (owner, name) in &named {
+            let signature = |class: u32| {
+                let members = self.classes[class as usize].members.as_ref();
+                members.map_or("", |m| m.signature.as_str())
+            };
+            let texts = match self.declaring(*owner, name) {
+                Some((_, method)) if method.has_code => continue,
+                Some((found, method)) => [name, method.signature.as_str(), signature(found)],
+                None => [name, "", signature(*owner)],
+            };
+            self.with_what_they_hold(&mut inside, self.named_in(texts));
+        }
+        let mut parts = Components::new();
+        if inside.iter().any(|i| self.classes[*i as usize].unbounded) {
+            parts.insert("unbounded", self.everything());
+        }
+
+        let mut queue: Vec<u32> = inside.iter().copied().collect();
+        while let Some(i) = queue.pop() {
+            for above in &self.classes[i as usize].supers {
+                if let Some(above) = self.find_main(above)
+                    && inside.insert(above)
+                {
+                    queue.push(above);
+                }
+            }
+        }
+        let mut classes = Digest::new();
+        for i in inside {
+            let c = &self.classes[i as usize];
+            classes
+                .field(&c.name)
+                .field(c.outline())
+                .field(&self.set_up(i))
+                .field(self.settings_of(i))
+                .field(self.around.get(&i).map_or("", String::as_str));
+        }
+
+        let mut declarations = Digest::new();
+        for (owner, name) in named {
+            let c = &self.classes[owner as usize];
+            match self.declaring(owner, name) {
+                Some((_, method)) if method.has_code => {}
+                Some((found, method)) => {
+                    declarations
+                        .field(&c.name)
+                        .field(name)
+                        .field(&method.shape)
+                        .field(self.classes[found as usize].frame());
+                }
+                // Declared by a library type the class extends.
+                None => {
+                    declarations.field(&c.name).field(name).field(c.frame());
+                }
+            }
+        }
+
+        let mut start = Digest::new();
+        for input in shared.iter().flat_map(|inputs| inputs.iter()) {
+            let Some(Used::Method { class, member } | Used::Handed { class, member }) =
+                windows::used(input)
+            else {
+                continue;
+            };
+            let Some(i) = self.find_main(class) else {
+                start.field(input).field("-");
+                continue;
+            };
+            let c = &self.classes[i as usize];
+            // A constructor that only makes its object matters to the tests that go on to use
+            // the object, and they depend on it themselves. One that does something with
+            // another object of the project has left that done for every test. Which of the
+            // class's constructors ran does not matter: one that takes something new has
+            // another descriptor, and the one seen running is gone.
+            if is_initializer(member) {
+                if !self.set_up_keeps_to_itself(c) {
+                    start
+                        .field(class)
+                        .field(c.initializers())
+                        .field(self.settings_of(i));
+                }
+                continue;
+            }
+            // The same for a method that only makes a bean, found again by its name.
+            let name = member.split_once('(').map_or(member, |(name, _)| name);
+            if self.makers.contains(&input[2..])
+                || c.method(member).is_none()
+                    && self.maker_names.contains(&format!("{class}#{name}"))
+            {
+                continue;
+            }
+            start.field(input);
+            match c.method(member) {
+                Some(method) => start.field(&method.body).field(&method.shape),
+                None if c.members.is_none() => start.field(&c.hash),
+                None => start.field("-"),
+            };
+            // Whatever the start read of the class's settings went into what it was building.
+            start.field(self.settings_of(i));
+        }
+
+        parts.insert("executed", executed.finish());
+        parts.insert("classes", classes.finish());
+        parts.insert("named", declarations.finish());
+        parts.insert("start-code", start.finish());
+        Ok(parts)
+    }
+
+    /// What one test starting the application again is enough to check: how every class the
+    /// start ran code of is declared and constructed, and the same for every bean that only
+    /// waits to be used, which covers one that is new. A change there can keep the application
+    /// from starting, which any one test shows; what else it changes shows in the tests that
+    /// run code of that class, and those depend on it themselves.
+    fn shared_check(&self, inputs: &[String]) -> Result<Option<(&'static str, String)>> {
+        let mut started: BTreeSet<&str> = BTreeSet::new();
+        for input in inputs {
+            match windows::used(input) {
+                Some(
+                    Used::Method { class, .. } | Used::Handed { class, .. } | Used::Class(class),
+                ) => {
+                    started.insert(class);
+                }
+                None => {}
+            }
+        }
+        let mut check = Digest::new();
+        check.field(&self.beans);
+        for name in started {
+            check.field(name);
+            match self.find_main(name) {
+                Some(i) => {
+                    let c = &self.classes[i as usize];
+                    check
+                        .field(c.outline())
+                        .field(c.initializers())
+                        .field(self.settings_of(i))
+                }
+                None => check.field("-"),
+            };
+        }
+        Ok(Some(("start-check", check.finish())))
     }
 
     fn facts(&self, unit: &str) -> Value {
@@ -739,6 +1357,220 @@ impl Analysis for Model {
             "reads_files": self.reads_files(&test),
             "process_or_network": self.unbounded(&test),
         })
+    }
+}
+
+/// The settings files that can be taken apart by key.
+struct SettingsFiles {
+    /// Index of the resource -> its entries.
+    entries: BTreeMap<usize, Vec<settings::Entry>>,
+    /// Every key, and both sides of every key cut at one of its dots, as `settings::normalized`
+    /// writes them: all a text has to be to take part in naming a key.
+    parts: HashSet<String>,
+}
+
+/// How one class names settings.
+#[derive(Default)]
+struct Asked {
+    /// Keys and prefixes handed to the class: the values reach its code and nothing else.
+    handed: Vec<String>,
+    /// Texts that could name a key some other way, where what the setting decides cannot be
+    /// followed: a condition on a bean, a schedule, a lookup by name.
+    loose: HashSet<String>,
+    /// Keys named as `${key}` in such a text.
+    loose_keys: Vec<String>,
+}
+
+impl SettingsFiles {
+    fn read(resources: &[Resource]) -> SettingsFiles {
+        let mut entries = BTreeMap::new();
+        let mut parts = HashSet::new();
+        for (i, r) in resources.iter().enumerate() {
+            let top = r.by_convention && !r.label.contains(CONVENTION_DIR);
+            if !(r.application && top && settings::is_settings_file(&r.name)) {
+                continue;
+            }
+            let Some(found) = fs::read_to_string(&r.path)
+                .ok()
+                .and_then(|text| settings::entries(&r.name, &text))
+            else {
+                continue;
+            };
+            for entry in &found {
+                let key = settings::normalized(&entry.key);
+                for (at, _) in key.match_indices('.') {
+                    parts.insert(key[..at].to_string());
+                    parts.insert(key[at + 1..].to_string());
+                }
+                parts.insert(key);
+            }
+            entries.insert(i, found);
+        }
+        SettingsFiles { entries, parts }
+    }
+
+    fn asked_by(&self, file: &ClassFile, members: Option<&Members>) -> Asked {
+        let mut asked = Asked::default();
+        if self.entries.is_empty() {
+            return asked;
+        }
+        let mut loose = |text: &str| {
+            let name = settings::normalized(text);
+            if self.parts.contains(&name) {
+                asked.loose.insert(name);
+            }
+            asked.loose_keys.extend(
+                settings::placeholders(text)
+                    .into_iter()
+                    .map(settings::normalized),
+            );
+        };
+        match members {
+            Some(members) => {
+                for (annotation, text) in &members.annotation_strings {
+                    match annotation.as_str() {
+                        ASKS_FOR_SETTING => asked.handed.extend(
+                            settings::placeholders(text)
+                                .into_iter()
+                                .map(settings::normalized),
+                        ),
+                        BINDS_SETTINGS => asked.handed.push(settings::normalized(text)),
+                        _ => loose(text),
+                    }
+                }
+                members.string_constants.iter().for_each(|text| loose(text));
+            }
+            // A class that is not taken apart: any text in it may name a key any way.
+            None => file.strings.iter().for_each(|text| loose(text)),
+        }
+        asked
+    }
+
+    /// The settings of each class as they are set, for the keys handed to it or to a class
+    /// below it. Every other setting goes into `rest`: it counts for all.
+    fn by_class(
+        &self,
+        resources: &[Resource],
+        classes: &[Class],
+        asks: &[Asked],
+        rest: &mut Digest,
+    ) -> HashMap<u32, String> {
+        let mut by_class = HashMap::new();
+        if self.entries.is_empty() {
+            return by_class;
+        }
+        let loose: Vec<&HashSet<String>> = asks
+            .iter()
+            .map(|asked| &asked.loose)
+            .filter(|loose| !loose.is_empty())
+            .collect();
+        let mut loose_keys: HashSet<&str> = asks
+            .iter()
+            .flat_map(|asked| &asked.loose_keys)
+            .map(String::as_str)
+            .collect();
+        let in_values: Vec<String> = self
+            .entries
+            .values()
+            .flatten()
+            .flat_map(|entry| settings::placeholders(&entry.value))
+            .map(settings::normalized)
+            .collect();
+        loose_keys.extend(in_values.iter().map(String::as_str));
+        // Other files a framework finds by itself can name a setting as well.
+        let searched: Vec<String> = resources
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| r.by_convention && !r.migration && !self.entries.contains_key(i))
+            .filter(|(_, r)| fs::metadata(&r.path).is_ok_and(|m| m.len() <= SEARCHED_BYTES))
+            .filter_map(|(_, r)| fs::read_to_string(&r.path).ok())
+            .collect();
+
+        let mut handed: BTreeMap<u32, Vec<(&str, usize, &str, &str)>> = BTreeMap::new();
+        let mut for_all = Vec::new();
+        for (resource, entries) in &self.entries {
+            let label = resources[*resource].label.as_str();
+            for entry in entries {
+                let key = settings::normalized(&entry.key);
+                let first = entry.key.split(['.', '[']).next().unwrap_or_default();
+                let under = |claim: &str| {
+                    key.strip_prefix(claim)
+                        .is_some_and(|more| more.is_empty() || more.starts_with(['.', '[']))
+                };
+                let owners: Vec<u32> = asks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, asked)| asked.handed.iter().any(|claim| under(claim)))
+                    .map(|(i, _)| i as u32)
+                    .collect();
+                let named_loosely = loose_keys.iter().any(|named| under(named))
+                    || loose.iter().any(|texts| {
+                        texts.contains(&key)
+                            || key.match_indices('.').any(|(at, _)| {
+                                texts.contains(&key[..at]) && texts.contains(&key[at + 1..])
+                            })
+                    })
+                    || searched.iter().any(|text| text.contains(&entry.key));
+                let row = (
+                    label,
+                    entry.document,
+                    entry.key.as_str(),
+                    entry.value.as_str(),
+                );
+                if owners.is_empty() || named_loosely || FRAMEWORK_SETTINGS.contains(&first) {
+                    for_all.push(row);
+                } else {
+                    for owner in owners {
+                        handed.entry(owner).or_default().push(row);
+                    }
+                }
+            }
+        }
+        let digest = |rows: &mut Vec<(&str, usize, &str, &str)>, into: &mut Digest| {
+            rows.sort_unstable();
+            for (label, document, key, value) in rows {
+                into.field(label)
+                    .field(&document.to_string())
+                    .field(key)
+                    .field(value);
+            }
+        };
+        digest(&mut for_all, rest);
+
+        // A class below can hand what it is given to the class above, which then runs with it.
+        let find = |name: &str| {
+            classes
+                .binary_search_by(|c| c.name.as_str().cmp(name))
+                .ok()
+                .filter(|i| classes[*i].set == SourceSet::Main)
+        };
+        let mut reaching: BTreeMap<u32, BTreeMap<&str, String>> = BTreeMap::new();
+        for (owner, mut rows) in handed {
+            let mut own = Digest::new();
+            digest(&mut rows, &mut own);
+            let own = own.finish();
+            let mut seen = HashSet::from([owner as usize]);
+            let mut queue = vec![owner as usize];
+            while let Some(i) = queue.pop() {
+                reaching
+                    .entry(i as u32)
+                    .or_default()
+                    .insert(&classes[owner as usize].name, own.clone());
+                for above in classes[i].supers.iter().filter_map(|name| find(name)) {
+                    if seen.insert(above) {
+                        queue.push(above);
+                    }
+                }
+            }
+        }
+        for (class, owners) in reaching {
+            let mut all = Digest::new();
+            for (owner, settings) in owners {
+                all.field(owner).field(&settings);
+            }
+            by_class.insert(class, all.finish());
+        }
+        by_class
     }
 }
 
@@ -752,12 +1584,173 @@ fn marks(set: SourceSet, annotation: &str) -> bool {
         "org/mockito/",
         "io/mockk/",
     ];
-    if LANGUAGE.iter().any(|p| annotation.starts_with(p)) {
+    let within = |prefixes: &[&str]| prefixes.iter().any(|p| annotation.starts_with(p));
+    if within(&LANGUAGE) || BRINGS_OTHERS.contains(&annotation) {
         return false;
     }
-    set == SourceSet::Main
-        || !(TEST_FRAMEWORKS.iter().any(|p| annotation.starts_with(p))
-            || annotation.starts_with("org/springframework/") && annotation.contains("/test/"))
+    match set {
+        SourceSet::Main => !within(&DATA_ANNOTATIONS),
+        SourceSet::Test | SourceSet::Fixtures => {
+            !(within(&TEST_FRAMEWORKS)
+                || annotation.starts_with("org/springframework/") && annotation.contains("/test/"))
+        }
+    }
+}
+
+/// What annotations act as. One the project declares is known to a framework only through the
+/// annotations it carries itself, so it stands for those; with none, the project's own code
+/// reads it, where the class or the method it is on is used.
+fn acting<'a>(
+    classes: &'a [Class],
+    annotations: impl IntoIterator<Item = &'a String>,
+) -> Vec<&'a str> {
+    fn add<'a>(classes: &'a [Class], annotation: &'a str, depth: u8, out: &mut Vec<&'a str>) {
+        let declared = classes
+            .binary_search_by(|c| c.name.as_str().cmp(annotation))
+            .ok()
+            .map(|i| &classes[i])
+            .filter(|c| {
+                c.supers
+                    .iter()
+                    .any(|s| s == "java/lang/annotation/Annotation")
+            });
+        match declared {
+            // Annotations cannot carry each other in a circle that means anything.
+            Some(class) if depth < 8 => {
+                for carried in &class.annotations {
+                    add(classes, carried, depth + 1, out);
+                }
+            }
+            _ => out.push(annotation),
+        }
+    }
+    let mut out = Vec::new();
+    for annotation in annotations {
+        add(classes, annotation, 0, &mut out);
+    }
+    out
+}
+
+/// Whether an annotation on a method or its parameters acts only where the method is used.
+fn local(annotation: &str) -> bool {
+    let within = |prefixes: &[&str]| prefixes.iter().any(|p| annotation.starts_with(p));
+    within(&LANGUAGE)
+        || within(&DATA_ANNOTATIONS)
+        || within(&LOCAL_ANNOTATIONS) && !HANDLES_FOR_ALL.contains(&annotation)
+}
+
+/// Whether the code of a constructor or static initializer leaves the other objects of the
+/// project alone: it calls no method of another project class, making objects aside.
+fn keeps_to_itself(classes: &[Class], class: &str, method: &Method) -> bool {
+    !method.refs.iter().any(|(owner, name)| {
+        owner != class
+            && name.contains('(')
+            && !is_initializer(name)
+            && classes
+                .binary_search_by(|c| c.name.as_str().cmp(owner))
+                .is_ok_and(|i| classes[i].set == SourceSet::Main)
+    })
+}
+
+/// Whether every constructor and the static initializer of the class leave the other objects of
+/// the project alone. Not known for a class that cannot be taken apart.
+fn set_up_keeps_to_itself(classes: &[Class], class: &Class) -> bool {
+    class.members.as_ref().is_some_and(|members| {
+        members
+            .methods
+            .values()
+            .filter(|method| method.initializer)
+            .all(|method| keeps_to_itself(classes, &class.name, method))
+    })
+}
+
+/// The class names in a descriptor.
+fn class_names(descriptor: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = descriptor;
+    while let Some((_, from)) = rest.split_once('L')
+        && let Some((name, after)) = from.split_once(';')
+    {
+        names.push(name);
+        rest = after;
+    }
+    names
+}
+
+fn main_class(classes: &[Class], name: &str) -> Option<usize> {
+    classes
+        .binary_search_by(|c| c.name.as_str().cmp(name))
+        .ok()
+        .filter(|i| classes[*i].set == SourceSet::Main)
+}
+
+/// The classes whose objects a method is called for: those its annotation names or, when it
+/// names none, those the method takes. `None` unless every one of them is the project's: who
+/// makes an object of a library's type cannot be seen.
+fn called_for(classes: &[Class], key: &str, method: &Method) -> Option<Vec<usize>> {
+    let mut names: Vec<&str> = method
+        .annotation_classes
+        .iter()
+        .filter(|(annotation, _)| CALLED_FOR_AN_OBJECT.contains(&annotation.as_str()))
+        .flat_map(|(_, class)| class_names(class))
+        .collect();
+    if names.is_empty() {
+        let taken = key.split_once('(').map_or("", |(_, rest)| rest);
+        names = class_names(taken.split_once(')').map_or("", |(taken, _)| taken));
+    }
+    let found: Option<Vec<usize>> = names.iter().map(|n| main_class(classes, n)).collect();
+    found.filter(|found| !found.is_empty())
+}
+
+/// The classes that a method making a bean counts for: the project type it returns, the
+/// project classes it constructs, and the project types above those, under which the bean
+/// can be asked for. `None` when it returns something that is not the project's: what the
+/// method then sets up cannot be followed.
+fn made_by(classes: &[Class], key: &str, method: &Method) -> Option<Vec<usize>> {
+    let returned = key.rsplit_once(')').map_or("", |(_, returned)| returned);
+    let mut made: Vec<usize> = class_names(returned)
+        .into_iter()
+        .map(|name| main_class(classes, name))
+        .collect::<Option<_>>()?;
+    if made.is_empty() {
+        return None;
+    }
+    let constructed = method
+        .refs
+        .iter()
+        .filter(|(_, name)| name.starts_with("<init>"))
+        .filter_map(|(owner, _)| main_class(classes, owner));
+    made.extend(constructed);
+    for class in made.clone() {
+        made.extend(above(classes, class));
+    }
+    made.sort_unstable();
+    made.dedup();
+    Some(made)
+}
+
+/// The main classes of the project above a class, through any number of steps.
+fn above(classes: &[Class], class: usize) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut queue = vec![class];
+    while let Some(i) = queue.pop() {
+        for name in &classes[i].supers {
+            if let Ok(up) = classes.binary_search_by(|c| c.name.as_str().cmp(name))
+                && classes[up].set == SourceSet::Main
+                && up != class
+                && !found.contains(&up)
+            {
+                found.push(up);
+                queue.push(up);
+            }
+        }
+    }
+    found
+}
+
+/// A constructor or a static initializer, from a member's name and descriptor.
+fn is_initializer(member: &str) -> bool {
+    member.starts_with("<init>(") || member.starts_with("<clinit>(")
 }
 
 /// Finds the classes that extend or implement a library type, directly or through project
@@ -1012,6 +2005,7 @@ mod tests {
     use super::testkit::Project;
     use super::*;
     use crate::jvm::classfile::testkit::class;
+    use crate::jvm::members::testkit::{self as kit, method};
 
     const SPRING_BOOT_TEST: &str = "org/springframework/boot/test/context/SpringBootTest";
     const WEB_MVC_TEST: &str = "org/springframework/boot/webmvc/test/autoconfigure/WebMvcTest";
@@ -1079,15 +2073,67 @@ mod tests {
         assert_eq!(m.kind_of("app/UnitTest"), Kind::Pure);
     }
 
-    /// The names of the observed components that differ between two models for these inputs.
-    fn seen_changed(before: &Model, after: &Model, inputs: &[&str]) -> Vec<&'static str> {
-        let inputs: Vec<String> = inputs.iter().map(|i| i.to_string()).collect();
-        let a = before.observed("app.BootTest", &inputs).unwrap();
-        let b = after.observed("app.BootTest", &inputs).unwrap();
+    const STEREOTYPE: &str = "org/springframework/stereotype/Component";
+    const IMPORT: &str = "org/springframework/context/annotation/Import";
+    const BEAN: &str = "org/springframework/context/annotation/Bean";
+    const GET: &str = "org/springframework/web/bind/annotation/GetMapping";
+
+    /// Writes a main class that has real methods.
+    fn main(p: &Project, spec: kit::ClassSpec) {
+        p.file(
+            &format!("build/classes/kotlin/main/{}.class", spec.name),
+            &spec.bytes(),
+        );
+    }
+
+    fn lines(inputs: &[&str]) -> Vec<String> {
+        inputs.iter().map(|i| i.to_string()).collect()
+    }
+
+    /// The names of the observed components that differ between two models, for a test that
+    /// ran `inputs` itself in an application whose start ran `start`.
+    fn seen_changed(
+        before: &Model,
+        after: &Model,
+        inputs: &[&str],
+        start: &[&str],
+    ) -> Vec<&'static str> {
+        let (inputs, start) = (lines(inputs), lines(start));
+        let a = before.observed("app.BootTest", &inputs, &[&start]).unwrap();
+        let b = after.observed("app.BootTest", &inputs, &[&start]).unwrap();
         b.iter()
             .filter(|(name, value)| a.get(*name) != Some(*value))
             .map(|(name, _)| *name)
             .collect()
+    }
+
+    /// What changes for a full-context test that ran `inputs` when `edit` is applied: the
+    /// derived components, then the observed ones.
+    fn step(
+        p: &Project,
+        inputs: &[&str],
+        start: &[&str],
+        edit: &dyn Fn(),
+    ) -> (Vec<&'static str>, Vec<&'static str>) {
+        let from = p.model();
+        edit();
+        let to = p.model();
+        (
+            changed(&from, &to, "app/BootTest"),
+            seen_changed(&from, &to, inputs, start),
+        )
+    }
+
+    fn nothing() -> (Vec<&'static str>, Vec<&'static str>) {
+        (Vec::new(), Vec::new())
+    }
+
+    fn seen(parts: &[&'static str]) -> (Vec<&'static str>, Vec<&'static str>) {
+        (Vec::new(), parts.to_vec())
+    }
+
+    fn derived(parts: &[&'static str]) -> (Vec<&'static str>, Vec<&'static str>) {
+        (parts.to_vec(), Vec::new())
     }
 
     #[test]
@@ -1104,99 +2150,437 @@ mod tests {
     }
 
     #[test]
-    fn a_full_context_test_depends_on_the_classes_its_jvm_loaded() {
+    fn a_full_context_test_depends_on_the_code_of_the_methods_it_ran() {
         let p = Project::new();
-        p.main(class("app/Loaded")).main(class("app/NeverLoaded"));
+        let a = || kit::class("app/A").annotated(STEREOTYPE, "");
+        main(&p, a().with(method("run").push("x")).with(method("other")));
+        main(&p, kit::class("app/B").with(method("run")));
         p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
-        let inputs = [
-            "class app/Loaded",
-            "class app/BootTest",
-            "class app/Gone$$Proxy",
-        ];
-        let before = p.model();
+        let ran = ["m app/A#run()V", "m app/Proxy$$Generated#run()V"];
 
-        p.main(class("app/NeverLoaded").strings(&["edited"]));
-        let other_edited = p.model();
-        p.main(class("app/Loaded").strings(&["edited"]));
-        let loaded_edited = p.model();
-
-        assert!(changed(&before, &other_edited, "app/BootTest").is_empty());
-        assert!(seen_changed(&before, &other_edited, &inputs).is_empty());
-        assert!(changed(&other_edited, &loaded_edited, "app/BootTest").is_empty());
+        // A method it did not run, in a class it used and in one it never touched; and line
+        // numbers moving.
         assert_eq!(
-            seen_changed(&other_edited, &loaded_edited, &inputs),
-            ["loaded"]
+            step(&p, &ran, &[], &|| {
+                main(
+                    &p,
+                    a().with(method("run").push("x").line(30))
+                        .with(method("other").push("edited")),
+                );
+                main(&p, kit::class("app/B").with(method("run").push("edited")));
+            }),
+            nothing()
+        );
+        // The code of a method it ran, and then the method going away.
+        assert_eq!(
+            step(&p, &ran, &[], &|| {
+                main(
+                    &p,
+                    a().with(method("run").push("edited")).with(method("other")),
+                );
+            }),
+            seen(&["executed"])
+        );
+        assert_eq!(
+            step(&p, &ran, &[], &|| main(&p, a().with(method("other")))),
+            seen(&["classes", "executed"])
         );
     }
 
     #[test]
-    fn a_full_context_test_depends_on_classes_a_scan_can_pick_up_unloaded() {
+    fn a_full_context_test_depends_on_how_the_classes_it_ran_code_of_are_declared() {
         let p = Project::new();
-        p.main(class("app/Plain"));
-        p.main(class("app/OffByProfile").annotated(&["org/springframework/stereotype/Component"]));
-        p.main(class("app/BaseRepository").implements(&["org/springframework/data/Repository"]));
-        p.main(
-            class("app/Compiled")
-                .annotated(&["kotlin/Metadata"])
-                .implements(&["java/lang/Runnable"]),
+        let a = || {
+            kit::class("app/A")
+                .extends("app/Base")
+                .with(method("run"))
+                .with(method("<init>"))
+        };
+        main(&p, a());
+        main(&p, kit::class("app/Base").with(method("<init>")));
+        main(&p, kit::class("app/Elsewhere").with(method("<init>")));
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        let ran = ["m app/A#run()V"];
+
+        // A helper only the class itself can call, and another class changing altogether.
+        assert_eq!(
+            step(&p, &ran, &[], &|| {
+                main(&p, a().with(method("help").flags(0x0002)));
+                main(
+                    &p,
+                    kit::class("app/Elsewhere")
+                        .field("f", None)
+                        .with(method("<init>").push("edited")),
+                );
+            }),
+            nothing()
+        );
+        // A field, a new method a request could be mapped to, a constructor, and the same in
+        // a class above it.
+        assert_eq!(
+            step(&p, &ran, &[], &|| main(&p, a().field("count", None))),
+            seen(&["classes"])
+        );
+        assert_eq!(
+            step(&p, &ran, &[], &|| {
+                main(&p, a().with(method("list").annotated(GET, "/list")))
+            }),
+            seen(&["classes"])
+        );
+        assert_eq!(
+            step(&p, &ran, &[], &|| {
+                main(
+                    &p,
+                    kit::class("app/A")
+                        .extends("app/Base")
+                        .with(method("run"))
+                        .with(method("<init>").push("edited")),
+                )
+            }),
+            seen(&["classes"])
+        );
+        assert_eq!(
+            step(&p, &ran, &[], &|| {
+                main(
+                    &p,
+                    kit::class("app/Base").with(method("<init>").push("edited")),
+                )
+            }),
+            seen(&["classes"])
+        );
+    }
+
+    /// A JVM sets a class up once. The test that happens to be first runs that code; every
+    /// later one works with the result.
+    #[test]
+    fn what_sets_a_class_up_counts_for_every_test_that_uses_the_class() {
+        let p = Project::new();
+        main(
+            &p,
+            kit::class("app/Catalog")
+                .with(method("<clinit>").flags(0x0008).call("app/Loader", "load"))
+                .with(method("find")),
+        );
+        main(&p, kit::class("app/Loader").with(method("load").push("v1")));
+        main(
+            &p,
+            kit::class("app/Limits").with(method("<clinit>").flags(0x0008).push("5")),
+        );
+        main(
+            &p,
+            kit::class("app/Service").with(method("run").read("app/Limits", "MAX")),
         );
         p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
-        p.test(class("app/OtherTest").annotated(&[WEB_MVC_TEST, "org/junit/jupiter/api/Tag"]));
-        let before = p.model();
-        let step = |edit: &dyn Fn()| {
-            let from = p.model();
-            edit();
-            changed(&from, &p.model(), "app/BootTest")
-        };
 
-        // Not picked up by anything: a plain class, compiler marks and language types, and
-        // another test with nothing but test annotations.
-        assert!(
+        // The loader ran in some earlier test's window, not in this one's.
+        assert_eq!(
+            step(&p, &["m app/Catalog#find()V"], &[], &|| {
+                main(&p, kit::class("app/Loader").with(method("load").push("v2")))
+            }),
+            seen(&["classes"])
+        );
+        // A field is read without running any method of its class.
+        assert_eq!(
+            step(&p, &["m app/Service#run()V"], &[], &|| {
+                main(
+                    &p,
+                    kit::class("app/Limits").with(method("<clinit>").flags(0x0008).push("9")),
+                )
+            }),
+            seen(&["classes"])
+        );
+    }
+
+    /// A repository interface has no code to run: what it does is in its declarations.
+    #[test]
+    fn a_full_context_test_depends_on_the_declarations_of_codeless_methods_it_called() {
+        let p = Project::new();
+        let repository = |query: &str| {
+            kit::class("app/Repository").with(
+                method("find")
+                    .annotated("org/springframework/data/jpa/repository/Query", query)
+                    .without_code(),
+            )
+        };
+        main(&p, repository("select a"));
+        main(
+            &p,
+            kit::class("app/Service")
+                .with(method("run").call("app/Repository", "find"))
+                .with(method("idle").call("app/Other", "find")),
+        );
+        main(
+            &p,
+            kit::class("app/Other").with(method("find").annotated(GET, "/a").without_code()),
+        );
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        let ran = ["m app/Service#run()V"];
+
+        assert_eq!(
+            step(&p, &ran, &[], &|| main(&p, repository("select b"))),
+            seen(&["named"])
+        );
+        // Called only by a method the test did not run.
+        assert_eq!(
+            step(&p, &ran, &[], &|| {
+                main(
+                    &p,
+                    kit::class("app/Other")
+                        .with(method("find").annotated(GET, "/b").without_code()),
+                )
+            }),
+            nothing()
+        );
+    }
+
+    /// Whatever stands behind a method without code works from how the types that the method
+    /// and its class name are declared: a row is read into a class nobody may have made.
+    #[test]
+    fn a_codeless_method_counts_with_the_types_its_declaration_names() {
+        let p = Project::new();
+        let row = |name: &str, fields: &[&str]| {
+            fields
+                .iter()
+                .fold(kit::class(name), |c, field| c.field(field, None))
+        };
+        main(
+            &p,
+            kit::class("app/Rows")
+                .implements("lib/Repository")
+                .signed("Ljava/lang/Object;Llib/Repository<Lapp/Row;Ljava/lang/Long;>;")
+                .with(method("count").typed("()Lapp/Tally;").without_code()),
+        );
+        main(&p, row("app/Row", &["id"]).holding("part", "Lapp/Part;"));
+        main(&p, row("app/Part", &["id"]));
+        main(&p, row("app/Tally", &["n"]));
+        main(&p, row("app/Unrelated", &["id"]));
+        main(
+            &p,
+            kit::class("app/Service")
+                .with(method("count").call("app/Rows", "count()Lapp/Tally;"))
+                .with(method("load").call("app/Rows", "findById")),
+        );
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        let counted = ["m app/Service#count()V"];
+        let loaded = ["m app/Service#load()V"];
+        let edit =
+            |ran: &[&str], name: &str| step(&p, ran, &[], &|| main(&p, row(name, &["id", "more"])));
+
+        // What the method returns, and what its class is declared over, with what that holds.
+        assert_eq!(edit(&counted, "app/Tally"), seen(&["classes"]));
+        assert_eq!(edit(&loaded, "app/Part"), seen(&["classes"]));
+        assert_eq!(edit(&loaded, "app/Unrelated"), nothing());
+    }
+
+    #[test]
+    fn code_the_start_of_the_application_ran_counts_for_every_test_using_it() {
+        let p = Project::new();
+        let config = |value: &str| {
+            kit::class("app/Config")
+                .annotated(STEREOTYPE, "")
+                .with(method("<init>"))
+                .with(method("mapper").annotated(BEAN, "").push(value))
+        };
+        let service = |value: &str| {
+            kit::class("app/Service")
+                .annotated(STEREOTYPE, "")
+                .with(method("<init>").push(value))
+                .with(method("run"))
+        };
+        main(&p, config("v1"));
+        main(&p, service("v1"));
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        let start = [
+            "m app/Config#<init>()V",
+            "m app/Config#mapper()V",
+            "m app/Service#<init>()V",
+        ];
+
+        assert_eq!(
+            step(&p, &[], &start, &|| main(&p, config("v2"))),
+            seen(&["start-code"])
+        );
+        // A constructor only makes the object; the tests that go on to use it depend on it
+        // themselves.
+        let before = p.model();
+        assert_eq!(
+            step(&p, &[], &start, &|| main(&p, service("v2"))),
+            nothing()
+        );
+        assert_eq!(
+            step(&p, &["m app/Service#run()V"], &start, &|| {
+                main(&p, service("v3"))
+            }),
+            seen(&["classes"])
+        );
+        // A constructor that does something with another object of the project is more than
+        // that: what it did there stays, whoever uses the application afterwards.
+        let constructed_by = |constructor: kit::MethodSpec| {
+            kit::class("app/Service")
+                .annotated(STEREOTYPE, "")
+                .with(constructor)
+                .with(method("run"))
+        };
+        let keeping_to_itself = constructed_by(
+            method("<init>")
+                .push("v3")
+                .call("app/Service", "own")
+                .create("app/Helper"),
+        );
+        let registering = |value: &str| {
+            constructed_by(
+                method("<init>")
+                    .push(value)
+                    .call("app/Registry", "register"),
+            )
+        };
+        main(&p, kit::class("app/Registry").with(method("register")));
+        assert_eq!(
+            step(&p, &[], &start, &|| main(&p, keeping_to_itself.clone())),
+            nothing()
+        );
+        assert_eq!(
+            step(&p, &[], &start, &|| main(&p, registering("v3"))),
+            (vec!["wiring"], vec!["start-code"])
+        );
+        assert_eq!(
+            step(&p, &[], &start, &|| main(&p, registering("v4"))),
+            seen(&["start-code"])
+        );
+        main(&p, service("v3"));
+        // That the application still starts is for one of them to check.
+        let check = |m: &Model| m.shared_check(&lines(&start)).unwrap().unwrap();
+        assert_eq!(check(&before).0, "start-check");
+        assert_ne!(check(&before), check(&p.model()));
+        let again = p.model();
+        main(&p, config("v3"));
+        assert_eq!(check(&again), check(&p.model()));
+    }
+
+    #[test]
+    fn what_a_framework_picks_up_on_its_own_counts_for_every_full_context_test() {
+        let p = Project::new();
+        let bean = || {
+            kit::class("app/Bean")
+                .annotated(STEREOTYPE, "")
+                .with(method("run"))
+        };
+        main(&p, bean());
+        main(&p, kit::class("app/Plain").with(method("run")));
+        p.main(class("app/BaseRepository").implements(&["org/springframework/data/Repository"]));
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        p.test(class("app/OtherTest").annotated(&[
+            WEB_MVC_TEST,
+            "org/junit/jupiter/api/Tag",
+            IMPORT,
+        ]));
+        let step = |edit: &dyn Fn()| step(&p, &[], &[], edit);
+
+        // Acts only where it is used: code, a member that a request is mapped to, a class
+        // that only carries data, a plain class; and another test with test annotations only.
+        assert_eq!(
             step(&|| {
-                p.main(class("app/Plain").strings(&["edited"]));
-                p.main(class("app/New"));
-                p.main(
-                    class("app/Compiled")
-                        .annotated(&["kotlin/Metadata"])
-                        .implements(&["java/lang/Runnable"])
-                        .strings(&["edited"]),
+                main(
+                    &p,
+                    bean()
+                        .field("count", None)
+                        .with(method("more").push("x"))
+                        .with(method("list").annotated(GET, "/list")),
+                );
+                main(
+                    &p,
+                    kit::class("app/Plain").with(method("run").push("edited")),
+                );
+                main(&p, kit::class("app/New"));
+                main(
+                    &p,
+                    kit::class("app/Dto")
+                        .annotated("com/fasterxml/jackson/annotation/JsonInclude", ""),
                 );
                 p.test(
                     class("app/OtherTest")
-                        .annotated(&[WEB_MVC_TEST, "org/junit/jupiter/api/Tag"])
+                        .annotated(&[WEB_MVC_TEST, "org/junit/jupiter/api/Tag", IMPORT])
                         .strings(&["edited"]),
                 );
-            })
-            .is_empty()
+            }),
+            nothing()
+        );
+        // A class a framework picks up changes how it is declared, or appears.
+        assert_eq!(
+            step(&|| main(&p, bean().annotated("app/Primary", ""))),
+            derived(&["wiring"])
         );
         assert_eq!(
-            changed(&before, &p.model(), "app/BootTest"),
-            [] as [&str; 0]
+            step(&|| main(
+                &p,
+                kit::class("app/NewBean").annotated("app/OwnStereotype", "")
+            )),
+            derived(&["wiring"])
         );
-
-        // An annotated class changes, a new one appears.
+        // A method a framework calls on its own appears, or changes what it is declared as.
         assert_eq!(
             step(&|| {
-                p.main(
-                    class("app/OffByProfile")
-                        .annotated(&["org/springframework/stereotype/Component"])
-                        .strings(&["now on"]),
-                );
+                main(
+                    &p,
+                    kit::class("app/Plain").with(method("run")).with(
+                        method("on")
+                            .annotated("org/springframework/context/event/EventListener", ""),
+                    ),
+                )
             }),
-            ["wiring"]
-        );
-        assert_eq!(
-            step(&|| {
-                p.main(class("app/NewBean").annotated(&["app/OwnStereotype"]));
-            }),
-            ["wiring"]
+            derived(&["wiring"])
         );
         // A class with a library type above it, also through a project class.
         assert_eq!(
             step(&|| {
                 p.main(class("app/UserRepository").implements(&["app/BaseRepository"]));
             }),
-            ["wiring"]
+            derived(&["wiring"])
+        );
+        // An annotation of the project's own that no framework knows: it is read by the
+        // project's code, where the class or the method is used.
+        let own = |name: &str| class(name).implements(&["java/lang/annotation/Annotation"]);
+        p.main(own("app/Access"));
+        main(&p, kit::class("app/Used").with(method("run")));
+        assert_eq!(
+            step(&|| {
+                main(
+                    &p,
+                    kit::class("app/Used")
+                        .annotated("app/Access", "")
+                        .with(method("run").annotated("app/Access", "admin")),
+                );
+            }),
+            nothing()
+        );
+        // One that carries a framework's annotation acts as that one does.
+        p.main(
+            own("app/Wiring").annotated(&["org/springframework/context/annotation/Configuration"]),
+        );
+        assert_eq!(
+            step(&|| main(
+                &p,
+                kit::class("app/Used")
+                    .annotated("app/Wiring", "")
+                    .with(method("run"))
+            )),
+            derived(&["wiring"])
+        );
+        // Not a class declared inside a method: only the code around it makes one.
+        assert_eq!(
+            step(&|| {
+                p.test(
+                    class("app/OtherTest$check$1")
+                        .implements(&["org/junit/jupiter/api/function/Executable"])
+                        .inside_a_method(),
+                );
+                p.main(
+                    class("app/Plain$run$1")
+                        .implements(&["org/springframework/data/Repository"])
+                        .inside_a_method(),
+                );
+            }),
+            nothing()
         );
         // A test-side class with an annotation that is not a test framework's.
         assert_eq!(
@@ -1206,7 +2590,675 @@ mod tests {
                         .annotated(&["org/springframework/context/annotation/Configuration"]),
                 );
             }),
-            ["wiring"]
+            derived(&["wiring"])
+        );
+    }
+
+    /// A request can be turned down after its method was found and before the method is
+    /// entered: by a check on who asks, or because what was sent does not fit what the method
+    /// takes. The test still depends on how the method is declared, and on the types it takes.
+    #[test]
+    fn a_method_a_framework_was_about_to_call_counts_though_it_was_never_entered() {
+        let p = Project::new();
+        let api = |path: &str| {
+            kit::class("app/Api").with(
+                method("create")
+                    .typed("(Lapp/Request;)V")
+                    .annotated(GET, path),
+            )
+        };
+        let item = |fields: &[&str]| {
+            fields
+                .iter()
+                .fold(kit::class("app/Item"), |c, name| c.field(name, None))
+        };
+        main(&p, api("/items"));
+        main(
+            &p,
+            kit::class("app/Request").holding("items", "Ljava/util/List<Lapp/Item;>;"),
+        );
+        main(&p, item(&["count"]));
+        main(&p, kit::class("app/Other").with(method("run")));
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        const HANDED: [&str; 1] = ["r app/Api#create(Lapp/Request;)V"];
+        const ENTERED: [&str; 1] = ["m app/Api#create(Lapp/Request;)V"];
+
+        assert_eq!(
+            step(&p, &HANDED, &[], &|| main(&p, api("/things"))),
+            seen(&["classes", "executed"])
+        );
+        // What it would have been handed, and what that holds.
+        assert_eq!(
+            step(&p, &HANDED, &[], &|| main(&p, item(&["count", "unit"]))),
+            seen(&["classes"])
+        );
+        assert_eq!(
+            step(&p, &HANDED, &[], &|| main(
+                &p,
+                kit::class("app/Other").with(method("run").push("edited"))
+            )),
+            nothing()
+        );
+        // A method that was entered made what it was handed, or the test did.
+        assert_eq!(
+            step(&p, &ENTERED, &[], &|| main(&p, item(&["count"]))),
+            nothing()
+        );
+    }
+
+    /// A method that a framework calls when an object of some type turns up (a failure to
+    /// answer for, an event) acts in the tests in which such an object was made.
+    #[test]
+    fn a_method_called_for_an_object_counts_for_the_tests_that_made_one() {
+        const HANDLER: &str = "org/springframework/web/bind/annotation/ExceptionHandler";
+        const LISTENER: &str = "org/springframework/context/event/EventListener";
+        let p = Project::new();
+        let advice = |methods: Vec<kit::MethodSpec>| {
+            methods.into_iter().fold(
+                kit::class("app/Advice").annotated(
+                    "org/springframework/web/bind/annotation/RestControllerAdvice",
+                    "",
+                ),
+                kit::ClassSpec::with,
+            )
+        };
+        main(&p, advice(Vec::new()));
+        main(&p, kit::class("app/Failure").with(method("<init>")));
+        main(
+            &p,
+            kit::class("app/Worse")
+                .extends("app/Failure")
+                .with(method("<init>")),
+        );
+        main(&p, kit::class("app/Other").with(method("run")));
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        const FAILED: [&str; 1] = ["m app/Worse#<init>()V"];
+        let on_failure = || {
+            method("on")
+                .typed("(Ljava/lang/Object;)V")
+                .annotated(HANDLER, "class app/Failure")
+        };
+
+        // Named by the annotation, or by what the method takes.
+        assert_eq!(
+            step(&p, &FAILED, &[], &|| main(&p, advice(vec![on_failure()]))),
+            seen(&["classes"])
+        );
+        assert_eq!(
+            step(&p, &OTHER, &[], &|| main(&p, advice(Vec::new()))),
+            nothing()
+        );
+        assert_eq!(
+            step(&p, &FAILED, &[], &|| main(
+                &p,
+                advice(vec![
+                    method("heard")
+                        .typed("(Lapp/Failure;)V")
+                        .annotated(LISTENER, "")
+                ])
+            )),
+            seen(&["classes"])
+        );
+        // For an object that is not the project's, nobody can be seen making one.
+        assert_eq!(
+            step(&p, &OTHER, &[], &|| main(
+                &p,
+                advice(vec![
+                    method("on")
+                        .typed("(Lorg/springframework/web/HttpMediaTypeException;)V")
+                        .annotated(HANDLER, "")
+                ])
+            )),
+            derived(&["wiring"])
+        );
+    }
+
+    /// A method that makes a bean out of what it is handed is that bean's constructor in
+    /// another place.
+    #[test]
+    fn a_method_that_only_makes_a_bean_counts_where_the_bean_is_used() {
+        const BEAN: &str = "org/springframework/context/annotation/Bean";
+        let p = Project::new();
+        let config = |methods: Vec<kit::MethodSpec>| {
+            methods.into_iter().fold(
+                kit::class("app/Config")
+                    .annotated("org/springframework/context/annotation/Configuration", ""),
+                kit::ClassSpec::with,
+            )
+        };
+        let planner = |value: &str| {
+            method("planner")
+                .typed("()Lapp/Plans;")
+                .annotated(BEAN, "")
+                .push(value)
+                .create("app/Planner")
+                .call("app/Planner", "<init>")
+        };
+        main(&p, config(vec![planner("a")]));
+        main(&p, kit::class("app/Plans"));
+        main(
+            &p,
+            kit::class("app/Planner")
+                .implements("app/Plans")
+                .with(method("<init>"))
+                .with(method("plan")),
+        );
+        main(&p, kit::class("app/Ledger").with(method("write")));
+        main(&p, kit::class("app/Other").with(method("run")));
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        const PLANNED: [&str; 1] = ["m app/Planner#plan()V"];
+        let start = ["m app/Config#planner()Lapp/Plans;"];
+        let check = |m: &Model| m.shared_check(&lines(&start)).unwrap().unwrap();
+
+        let before = p.model();
+        assert_eq!(
+            step(&p, &OTHER, &start, &|| main(&p, config(vec![planner("b")]))),
+            nothing()
+        );
+        assert_ne!(check(&before), check(&p.model()));
+        assert_eq!(
+            step(&p, &PLANNED, &start, &|| main(
+                &p,
+                config(vec![planner("c")])
+            )),
+            seen(&["classes"])
+        );
+        // One that makes something of a library's, or does more than make its bean, counts
+        // for every test of the application it ran in.
+        let clock = method("clock")
+            .typed("()Ljava/time/Clock;")
+            .annotated(BEAN, "");
+        assert_eq!(
+            step(&p, &OTHER, &start, &|| main(
+                &p,
+                config(vec![planner("c"), clock.clone()])
+            )),
+            derived(&["wiring"])
+        );
+        assert_eq!(
+            step(&p, &OTHER, &start, &|| main(
+                &p,
+                config(vec![
+                    planner("c").call("app/Ledger", "write"),
+                    clock.clone()
+                ])
+            )),
+            (vec!["wiring"], vec!["start-code"])
+        );
+    }
+
+    /// A constructor or a bean-making method that takes something new has another descriptor:
+    /// the one the start was seen running is gone. That is still a change to how the object is
+    /// made, for the tests that use the object, and not to what the start did for all.
+    #[test]
+    fn a_constructor_or_bean_method_that_takes_something_new_counts_where_its_object_is_used() {
+        const BEAN: &str = "org/springframework/context/annotation/Bean";
+        let p = Project::new();
+        let service = |constructor: &str| {
+            kit::class("app/Service")
+                .annotated(STEREOTYPE, "")
+                .with(method("<init>").typed(constructor))
+                .with(method("run"))
+        };
+        let config = |planner: &str| {
+            kit::class("app/Config")
+                .annotated("org/springframework/context/annotation/Configuration", "")
+                .with(
+                    method("planner")
+                        .typed(planner)
+                        .annotated(BEAN, "")
+                        .call("app/Planner", "<init>"),
+                )
+        };
+        main(&p, service("()V"));
+        main(&p, config("()Lapp/Planner;"));
+        main(&p, kit::class("app/Planner").with(method("plan")));
+        main(&p, kit::class("app/Ledger").with(method("write")));
+        main(&p, kit::class("app/Other").with(method("run")));
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        let start = [
+            "m app/Service#<init>()V",
+            "m app/Config#planner()Lapp/Planner;",
+        ];
+        let check = |m: &Model| m.shared_check(&lines(&start)).unwrap().unwrap();
+
+        let before = p.model();
+        assert_eq!(
+            step(&p, &OTHER, &start, &|| {
+                main(&p, service("(Lapp/Ledger;)V"));
+                main(&p, config("(Lapp/Ledger;)Lapp/Planner;"));
+            }),
+            nothing()
+        );
+        assert_ne!(check(&before), check(&p.model()));
+        assert_eq!(
+            step(&p, &["m app/Service#run()V"], &start, &|| main(
+                &p,
+                service("(Lapp/Ledger;Lapp/Planner;)V")
+            )),
+            seen(&["classes"])
+        );
+        // The new one does something to another object: that is done for every test.
+        assert_eq!(
+            step(&p, &OTHER, &start, &|| main(
+                &p,
+                kit::class("app/Service")
+                    .annotated(STEREOTYPE, "")
+                    .with(
+                        method("<init>")
+                            .typed("(Lapp/Ledger;)V")
+                            .call("app/Ledger", "write")
+                    )
+                    .with(method("run"))
+            )),
+            (vec!["wiring"], vec!["start-code"])
+        );
+    }
+
+    /// A plain bean does nothing until something uses it: a class asking for it, or for a type
+    /// above it. So it counts where it is used, and whether the application still starts with
+    /// it is for one test to check.
+    #[test]
+    fn a_bean_that_waits_to_be_used_does_not_count_for_every_full_context_test() {
+        const SERVICE: &str = "org/springframework/stereotype/Service";
+        const ADVICE: &str = "org/springframework/web/bind/annotation/RestControllerAdvice";
+        let p = Project::new();
+        main(
+            &p,
+            kit::class("app/CardPayments")
+                .annotated(SERVICE, "")
+                .implements("app/Payments")
+                .with(method("<init>"))
+                .with(method("pay")),
+        );
+        main(&p, kit::class("app/Payments"));
+        main(&p, kit::class("app/Ledger").with(method("write")));
+        main(&p, kit::class("app/Other").with(method("run")));
+        p.main(
+            class("app/Listener").implements(&["org/springframework/context/ApplicationListener"]),
+        );
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        let start = ["m app/CardPayments#<init>()V"];
+        let check = |m: &Model| m.shared_check(&lines(&start)).unwrap().unwrap();
+        let service = |name: &str| {
+            kit::class(name)
+                .annotated(SERVICE, "")
+                .with(method("<init>"))
+        };
+
+        // A new one, and its constructor asking for something else.
+        let before = p.model();
+        assert_eq!(
+            step(&p, &OTHER, &start, &|| main(&p, service("app/Reports"))),
+            nothing()
+        );
+        let added = p.model();
+        assert_ne!(check(&before), check(&added));
+        main(
+            &p,
+            service("app/Reports").with(method("<init>").annotated("x/Lazy", "")),
+        );
+        assert_ne!(check(&added), check(&p.model()));
+        // Under a type of the project: a test that ran code under that type may now be handed
+        // the new one.
+        assert_eq!(
+            step(&p, &["m app/CardPayments#pay()V"], &start, &|| {
+                main(&p, service("app/CashPayments").implements("app/Payments"))
+            }),
+            seen(&["classes"])
+        );
+
+        // More than waiting to be used: it applies to every request, a library finds it by its
+        // type, or constructing it does something to another object.
+        let for_all = |spec: kit::ClassSpec| step(&p, &OTHER, &start, &|| main(&p, spec.clone()));
+        assert_eq!(
+            for_all(kit::class("app/Errors").annotated(ADVICE, "")),
+            derived(&["wiring"])
+        );
+        assert_eq!(
+            for_all(service("app/Audit").implements("app/Listener")),
+            derived(&["wiring"])
+        );
+        assert_eq!(
+            for_all(
+                kit::class("app/Booking")
+                    .annotated(SERVICE, "")
+                    .with(method("<init>").call("app/Ledger", "write"))
+            ),
+            derived(&["wiring"])
+        );
+    }
+
+    #[test]
+    fn a_full_context_test_derives_nothing_from_the_main_code_its_own_code_names() {
+        let p = Project::new();
+        main(&p, kit::class("app/Service").with(method("run")));
+        main(&p, kit::class("app/Behind").with(method("run")));
+        p.test(
+            class("app/BootTest")
+                .annotated(&[SPRING_BOOT_TEST])
+                .refs(&["app/Service", "app/Fixture"]),
+        );
+        p.test(class("app/Fixture"));
+        let step = |edit: &dyn Fn()| step(&p, &[], &[], edit);
+
+        assert_eq!(
+            step(&|| {
+                main(
+                    &p,
+                    kit::class("app/Service").with(method("run").call("app/Behind", "run")),
+                );
+                main(
+                    &p,
+                    kit::class("app/Behind").with(method("run").push("edited")),
+                );
+            }),
+            nothing()
+        );
+        // How a class the test names is declared, and the test's own side.
+        assert_eq!(
+            step(&|| {
+                main(
+                    &p,
+                    kit::class("app/Service")
+                        .with(method("run").call("app/Behind", "run"))
+                        .with(method("more")),
+                )
+            }),
+            derived(&["declared"])
+        );
+        assert_eq!(
+            step(&|| {
+                p.test(class("app/Fixture").strings(&["edited"]));
+            }),
+            derived(&["reach"])
+        );
+    }
+
+    const VALUE: &str = "org/springframework/beans/factory/annotation/Value";
+    const BOUND: &str = "org/springframework/boot/context/properties/ConfigurationProperties";
+    const SETTINGS: &str = "src/main/resources/application.yml";
+
+    /// A project whose `Mailer` asks for `app.mail.from` and `app.mail.ttl`, and whose
+    /// `Storage` binds everything under `app.storage`.
+    fn with_settings() -> Project {
+        let p = Project::new();
+        main(
+            &p,
+            kit::class("app/Mailer")
+                .with(method("<init>").annotated(VALUE, "${app.mail.from}"))
+                .with(method("send").annotated(VALUE, "#{${app.mail.ttl:24} * 2}")),
+        );
+        main(
+            &p,
+            kit::class("app/Storage")
+                .annotated(BOUND, "app.storage")
+                .with(method("<init>"))
+                .with(method("getBucket")),
+        );
+        main(&p, kit::class("app/Other").with(method("run")));
+        p.test(class("app/BootTest").annotated(&[SPRING_BOOT_TEST]));
+        p.file(SETTINGS, settings("a", "b", "").as_bytes());
+        p
+    }
+
+    fn settings(from: &str, bucket: &str, more: &str) -> String {
+        format!(
+            "app:\n  mail:\n    from: {from}\n  storage:\n    bucket-name: {bucket}\n  unused: 1\nspring:\n  main:\n    banner-mode: off\n{more}"
+        )
+    }
+
+    const MAILER: [&str; 1] = ["m app/Mailer#send()V"];
+    const OTHER: [&str; 1] = ["m app/Other#run()V"];
+
+    #[test]
+    fn a_setting_counts_for_the_tests_that_run_code_of_the_class_asking_for_it() {
+        let p = with_settings();
+        let edit = |ran: &[&str], text: String| {
+            step(&p, ran, &[], &|| {
+                p.file(SETTINGS, text.as_bytes());
+            })
+        };
+
+        assert_eq!(
+            edit(&MAILER, settings("changed", "b", "")),
+            seen(&["classes"])
+        );
+        assert_eq!(edit(&OTHER, settings("again", "b", "")), nothing());
+        // A key that was left to its default appears; in a file for one profile, too.
+        assert_eq!(
+            edit(&MAILER, settings("again", "b", "app.mail.ttl: 1\n")),
+            seen(&["classes"])
+        );
+        assert_eq!(
+            step(&p, &MAILER, &[], &|| {
+                p.file(
+                    "src/test/resources/application-test.properties",
+                    b"app.mail.from=test\n",
+                );
+            }),
+            seen(&["classes"])
+        );
+        // Comments and the order of keys say nothing.
+        assert_eq!(
+            step(&p, &MAILER, &[], &|| {
+                p.file(
+                    SETTINGS,
+                    b"# moved\nspring.main.banner-mode: off\napp:\n  unused: 1\n  mail: {ttl: 1, from: again}\n  storage:\n    bucket-name: b\n",
+                );
+            }),
+            nothing()
+        );
+    }
+
+    #[test]
+    fn settings_bound_by_prefix_count_where_the_bound_class_is_read() {
+        let p = with_settings();
+        let edit = || {
+            p.file(SETTINGS, settings("a", "changed", "").as_bytes());
+        };
+        let from = p.model();
+        edit();
+        let to = p.model();
+        let changes = |ran: &[&str], start: &[&str]| seen_changed(&from, &to, ran, start);
+
+        assert!(changed(&from, &to, "app/BootTest").is_empty());
+        assert_eq!(changes(&["m app/Storage#getBucket()V"], &[]), ["classes"]);
+        assert!(changes(&OTHER, &[]).is_empty());
+        // Constructed at the start: that it still can be is for one test to check. Read at the
+        // start: the value went into whatever was being built.
+        let constructed = ["m app/Storage#<init>()V"];
+        assert!(changes(&OTHER, &constructed).is_empty());
+        let check = |m: &Model| m.shared_check(&lines(&constructed)).unwrap().unwrap();
+        assert_ne!(check(&from), check(&to));
+        assert_eq!(
+            changes(&OTHER, &["m app/Storage#getBucket()V"]),
+            ["start-code"]
+        );
+    }
+
+    #[test]
+    fn a_setting_asked_for_below_counts_for_tests_running_code_of_the_class_above() {
+        let p = with_settings();
+        main(
+            &p,
+            kit::class("app/Mailer")
+                .extends("app/Sender")
+                .with(method("<init>").annotated(VALUE, "${app.mail.from}")),
+        );
+        main(&p, kit::class("app/Sender").with(method("send")));
+
+        assert_eq!(
+            step(&p, &["m app/Sender#send()V"], &[], &|| {
+                p.file(SETTINGS, settings("changed", "b", "").as_bytes());
+            }),
+            seen(&["classes"])
+        );
+    }
+
+    #[test]
+    fn a_setting_nobody_can_be_seen_using_counts_for_every_full_context_test() {
+        let for_all = |arrange: &dyn Fn(&Project), edit: &dyn Fn(&Project)| {
+            let p = with_settings();
+            arrange(&p);
+            step(&p, &OTHER, &[], &|| edit(&p))
+        };
+        let mail = |p: &Project| {
+            p.file(SETTINGS, settings("changed", "b", "").as_bytes());
+        };
+        let all = derived(&["app-resources"]);
+
+        // Nobody asks for it; the framework's own.
+        assert_eq!(
+            for_all(&|_| {}, &|p| {
+                p.file(
+                    SETTINGS,
+                    settings("a", "b", "")
+                        .replace("unused: 1", "unused: 2")
+                        .as_bytes(),
+                );
+            }),
+            all
+        );
+        assert_eq!(
+            for_all(&|_| {}, &|p| {
+                p.file(
+                    SETTINGS,
+                    settings("a", "b", "").replace("off", "console").as_bytes(),
+                );
+            }),
+            all
+        );
+        assert_eq!(
+            for_all(
+                &|p| main(
+                    p,
+                    kit::class("app/Asks")
+                        .with(method("run").annotated(VALUE, "${spring.main.banner-mode}"))
+                ),
+                &|p| {
+                    p.file(
+                        SETTINGS,
+                        settings("a", "b", "").replace("off", "console").as_bytes(),
+                    );
+                }
+            ),
+            all
+        );
+        // Named where it decides something other than a value handed to the class: by another
+        // annotation, whole or as a prefix and a name; by code; on the test side.
+        assert_eq!(
+            for_all(
+                &|p| main(
+                    p,
+                    kit::class("app/On").annotated("x/ConditionalOnProperty", "app.mail.from")
+                ),
+                &mail
+            ),
+            all
+        );
+        assert_eq!(
+            for_all(
+                &|p| main(
+                    p,
+                    kit::class("app/On")
+                        .annotated("x/ConditionalOnProperty", "app.mail")
+                        .with(method("run").annotated("x/Named", "from"))
+                ),
+                &mail
+            ),
+            all
+        );
+        assert_eq!(
+            for_all(
+                &|p| main(
+                    p,
+                    kit::class("app/On")
+                        .with(method("run").annotated("x/Scheduled", "${app.mail.from}"))
+                ),
+                &mail
+            ),
+            all
+        );
+        assert_eq!(
+            for_all(
+                &|p| main(
+                    p,
+                    kit::class("app/Reads").with(method("run").push("app.mail.from"))
+                ),
+                &mail
+            ),
+            all
+        );
+        assert_eq!(
+            for_all(
+                &|p| {
+                    p.test(class("app/TestBeans").strings(&["${app.mail.from}"]));
+                },
+                &mail
+            ),
+            all
+        );
+        // Named by another setting, or by another file the application reads.
+        assert_eq!(
+            for_all(
+                &|p| {
+                    p.file(
+                        SETTINGS,
+                        settings("a", "b", "app.link: ${app.mail.from}/x\n").as_bytes(),
+                    );
+                },
+                &|p| {
+                    p.file(
+                        SETTINGS,
+                        settings("changed", "b", "app.link: ${app.mail.from}/x\n").as_bytes(),
+                    );
+                }
+            ),
+            all
+        );
+        assert_eq!(
+            for_all(
+                &|p| {
+                    p.file(
+                        "src/main/resources/logback-spring.xml",
+                        b"<springProperty source=\"app.mail.from\"/>",
+                    );
+                },
+                &mail
+            ),
+            all
+        );
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_taken_apart_counts_as_a_whole() {
+        let p = with_settings();
+        let anchored = |from: &str| settings(from, "b", "x: &x 1\ny: *x\n");
+        p.file(SETTINGS, anchored("a").as_bytes());
+
+        assert_eq!(
+            step(&p, &OTHER, &[], &|| {
+                p.file(SETTINGS, anchored("changed").as_bytes());
+            }),
+            derived(&["ambient-resources", "app-resources"])
+        );
+    }
+
+    /// A slice starts the framework too, and the framework reads the settings files whoever
+    /// else names them.
+    #[test]
+    fn a_slice_depends_on_the_settings_files_as_a_whole() {
+        let p = with_settings();
+        p.test(class("app/SliceTest").annotated(&[WEB_MVC_TEST]));
+        p.test(class("app/ReadsIt").strings(&["application.yml"]));
+        let from = p.model();
+
+        p.file(SETTINGS, settings("changed", "b", "").as_bytes());
+
+        assert_eq!(
+            changed(&from, &p.model(), "app/SliceTest"),
+            ["app-resources"]
         );
     }
 
