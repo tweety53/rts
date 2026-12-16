@@ -61,7 +61,19 @@ fn parse(text: &str) -> Result<(String, UnitResult)> {
             .with_context(|| format!("missing attribute {name}"))?;
         value.parse().with_context(|| format!("attribute {name}"))
     };
-    let name = suite.attribute("name").context("missing attribute name")?;
+    // Kotlin multiplatform names the suite `Class[target]` without the package; the testcases
+    // carry the dotted class name.
+    let name = match suite
+        .children()
+        .find(|n| n.has_tag_name("testcase"))
+        .and_then(|n| n.attribute("classname"))
+    {
+        Some(classname) => classname,
+        None => {
+            let name = suite.attribute("name").context("missing attribute name")?;
+            name.split('[').next().unwrap_or(name)
+        }
+    };
     let top_level = name.split('$').next().unwrap_or(name).to_string();
     let result = UnitResult {
         passed: count("failures")? == 0 && count("errors")? == 0,
@@ -124,6 +136,22 @@ mod tests {
             }
         );
         assert!(results["app.BarTest"].passed);
+    }
+
+    #[test]
+    fn a_target_suffixed_suite_name_takes_its_package_from_the_testcases() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("TEST-app.FooTest.xml"),
+            r#"<testsuite name="FooTest[desktop]" tests="1" skipped="0" failures="0" errors="0" time="0.2">
+  <testcase name="works[desktop]" classname="app.FooTest" time="0.2"/>
+</testsuite>"#,
+        )
+        .unwrap();
+
+        let results = read(dir.path(), None).unwrap();
+
+        assert_eq!(results.keys().collect::<Vec<_>>(), ["app.FooTest"]);
     }
 
     #[test]
