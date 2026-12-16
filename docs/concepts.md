@@ -17,7 +17,7 @@ The form is always `rts <stack> <command>`. The stack's options say where the pr
 | Command | Does |
 |---------|------|
 | `run` | builds, selects, runs only the stale units, records the green ones |
-| `select [--out FILE] [--explain]` | prints the stale units and why; `--out` writes them as the stack's own test filter |
+| `select [--no-prepare] [--out FILE] [--explain]` | builds like `run` (unless `--no-prepare`), prints the stale units and why; `--out` writes them as the stack's own test filter |
 | `record --results PATH [--selected FILE] [--complete] [--since SECONDS]` | remembers the results of a run you started yourself |
 | `seed` | declares every unit up to date without running it |
 | `analyze [--units]` | shows how the units are classified |

@@ -21,8 +21,12 @@ How a key is built:
    string the class mentions, including class literals used as annotation values.
 2. **Link** classes into a graph: an edge for every project class mentioned, and for every string
    constant equal to a project class's dotted name (reflection).
-3. **Reach**: for each top-level class of the test source set, collect it, its nested classes and
-   everything reachable from them.
+3. **Reach**: for each top-level class of the test source set that runs tests, collect it, its
+   nested classes and everything reachable from them. A class runs tests when it is concrete and
+   it, a nested class, or a project superclass declares a JUnit test method (`@Test`,
+   `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`, `@TestTemplate`, JUnit 4's `@Test`), or
+   it holds a `@Nested` class. Abstract bases and helpers are not units; they stay in the graph,
+   so their users still go stale when they change.
 4. **Classify** the test class by what its test-side reach is annotated with:
 
    | Kind | Sign | Extra dependencies |

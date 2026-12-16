@@ -14,6 +14,13 @@ mod settings;
 mod sql;
 mod windows;
 
+/// Builds compiled projects for tests outside this module.
+#[cfg(test)]
+pub mod testkit {
+    pub use super::classfile::testkit::class;
+    pub use super::model::testkit::Project;
+}
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;

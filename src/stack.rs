@@ -133,7 +133,7 @@ pub trait Stack {
 pub mod testkit {
     //! A stack that lives in memory, to test everything that is not stack-specific.
 
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
 
@@ -236,6 +236,10 @@ pub mod testkit {
         /// The inputs behind each of those ids.
         pub shared: HashMap<String, Vec<String>>,
         pub prepare_exit: i32,
+        /// What `analyze` sees once `prepare` has run, when the build changes it.
+        pub after_prepare: Option<FakeAnalysis>,
+        /// How many times `prepare` ran.
+        pub prepared: Cell<u32>,
         /// The units of every `execute` call.
         pub executed: RefCell<Vec<Vec<String>>>,
         /// The units every `execute` call was told to watch, sorted.
@@ -252,11 +256,16 @@ pub mod testkit {
         }
 
         fn prepare(&self) -> Result<i32> {
+            self.prepared.set(self.prepared.get() + 1);
             Ok(self.prepare_exit)
         }
 
         fn analyze(&self) -> Result<Box<dyn Analysis>> {
-            Ok(Box::new(self.analysis.clone()))
+            let seen = match &self.after_prepare {
+                Some(after) if self.prepared.get() > 0 => after,
+                _ => &self.analysis,
+            };
+            Ok(Box::new(seen.clone()))
         }
 
         fn execute(&self, units: &[String], watch: &HashSet<String>) -> Result<Execution> {

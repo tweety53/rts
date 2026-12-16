@@ -449,6 +449,10 @@ struct Class {
     supers: Vec<String>,
     /// An anonymous or local class.
     inside_a_method: bool,
+    /// An abstract class or an interface.
+    is_abstract: bool,
+    /// Declares a JUnit test method, or is a `@Nested` test class.
+    declares_tests: bool,
     reads_files: bool,
     unbounded: bool,
     testcontainers: bool,
@@ -618,6 +622,11 @@ impl Model {
         let mut classes = Vec::with_capacity(parsed.len());
         for (i, (name, (file, set, hash, members))) in parsed.into_iter().enumerate() {
             asks.push(settings_files.asked_by(&file, members.as_ref()));
+            let declares_tests = file.declares_tests
+                || file
+                    .annotations
+                    .iter()
+                    .any(|a| classfile::CLASS_TEST_ANNOTATIONS.contains(&a.as_str()));
             let mut edges: BTreeSet<u32> = file
                 .class_refs
                 .iter()
@@ -664,6 +673,8 @@ impl Model {
                 annotations: file.annotations,
                 supers: file.supers,
                 inside_a_method: file.inside_a_method,
+                is_abstract: file.is_abstract,
+                declares_tests,
                 resource_words,
                 literal_paths,
                 migration_locations,
@@ -871,7 +882,7 @@ impl Model {
         for (i, c) in classes.iter().enumerate() {
             let top = top_level(&c.name);
             members.entry(top.to_string()).or_default().push(i as u32);
-            if c.set == SourceSet::Test {
+            if c.set == SourceSet::Test && runs_tests(&classes, &index, i) {
                 tests.insert(top.to_string());
             }
             if c.set == SourceSet::Main {
@@ -2034,6 +2045,34 @@ impl<'a> OutsideSupertypes<'a> {
     }
 }
 
+/// Whether a test engine runs the class `i` stands for: a concrete class that declares a test
+/// member or carries a class-level test annotation, or inherits one from a project class, or
+/// extends a library test base (a Kotest spec), or holds a nested class that does. An abstract
+/// class's tests run through its concrete subclasses; helpers run none.
+fn runs_tests(classes: &[Class], index: &HashMap<String, u32>, i: usize) -> bool {
+    if classes[i].is_abstract {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    let mut next = vec![i];
+    while let Some(at) = next.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        if classes[at].declares_tests {
+            return true;
+        }
+        for s in &classes[at].supers {
+            match index.get(s) {
+                Some(&j) => next.push(j as usize),
+                None if classfile::TEST_BASES.iter().any(|b| s.starts_with(b)) => return true,
+                None => {}
+            }
+        }
+    }
+    false
+}
+
 fn top_level(name: &str) -> &str {
     name.split('$').next().unwrap_or(name)
 }
@@ -2305,8 +2344,8 @@ mod tests {
         p.main(class("app/A").refs(&["app/B"]))
             .main(class("app/B"))
             .main(class("app/C"));
-        p.test(class("app/ATest").refs(&["app/A"]))
-            .test(class("app/CTest").refs(&["app/C"]));
+        p.test(class("app/ATest").refs(&["app/A"]).with_a_test())
+            .test(class("app/CTest").refs(&["app/C"]).with_a_test());
         let before = p.model();
 
         p.main(class("app/B").strings(&["edited"]));
@@ -2327,12 +2366,51 @@ mod tests {
         p.test(
             class("app/T$Inner")
                 .refs(&["app/ByNested"])
-                .strings(&["(Lapp/ByDescriptor;)V", "app.ByName"]),
+                .strings(&["(Lapp/ByDescriptor;)V", "app.ByName"])
+                .with_a_test(),
         );
         let m = p.model();
 
         assert_eq!(m.units(), ["app.T"]);
         assert_eq!(m.main_reach("app/T"), 3);
+    }
+
+    #[test]
+    fn only_classes_that_run_tests_are_units() {
+        let p = Project::new();
+        p.main(class("app/A"));
+        p.test(class("app/Helper").refs(&["app/A"]))
+            .test(class("app/HelperTest").refs(&["app/Helper"]).with_a_test())
+            .test(class("app/Base").abstract_class().with_a_test())
+            .test(class("app/Inherits").extends("app/Base"))
+            .test(class("app/Outer"))
+            .test(class("app/Outer$Inner").method_annotated("org/junit/Test"))
+            .test(class("app/Holder"))
+            .test(class("app/Holder$Group").annotated(&["org/junit/jupiter/api/Nested"]))
+            .test(class("app/Rules").field_annotated("com/tngtech/archunit/junit/ArchTest"))
+            .test(class("app/Properties").method_annotated("net/jqwik/api/Property"))
+            .test(class("app/All").annotated(&["org/junit/platform/suite/api/Suite"]))
+            .test(class("app/Spec").extends("io/kotest/core/spec/style/StringSpec"))
+            .test(class("app/Fixture").extends("app/Lib"));
+        let before = p.model();
+
+        assert_eq!(
+            before.units(),
+            [
+                "app.All",
+                "app.HelperTest",
+                "app.Holder",
+                "app.Inherits",
+                "app.Outer",
+                "app.Properties",
+                "app.Rules",
+                "app.Spec"
+            ]
+        );
+
+        p.test(class("app/Helper").refs(&["app/A"]).strings(&["edited"]));
+        let after = p.model();
+        assert_eq!(changed(&before, &after, "app/HelperTest"), ["reach"]);
     }
 
     #[test]
@@ -3973,11 +4051,17 @@ mod tests {
         );
         p.file(
             "build/classes/kotlin/desktop/test/app/ScreenTest.class",
-            &class("app/ScreenTest").refs(&["app/Screen"]).bytes(),
+            &class("app/ScreenTest")
+                .refs(&["app/Screen"])
+                .with_a_test()
+                .bytes(),
         );
         p.file(
             "build/classes/kotlin/desktop/test/app/PlainTest.class",
-            &class("app/PlainTest").refs(&["app/Plain"]).bytes(),
+            &class("app/PlainTest")
+                .refs(&["app/Plain"])
+                .with_a_test()
+                .bytes(),
         );
         // Another target's classes are not this target's.
         p.file(

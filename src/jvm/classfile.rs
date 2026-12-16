@@ -23,7 +23,37 @@ pub struct ClassFile {
     pub loads_resources: bool,
     /// An anonymous or local class: declared inside a method.
     pub inside_a_method: bool,
+    /// An abstract class or an interface: JUnit never instantiates it itself.
+    pub is_abstract: bool,
+    /// One of its methods or fields carries a test annotation a JUnit Platform engine runs.
+    pub declares_tests: bool,
 }
+
+/// The annotations that make a method, or a field, one a JUnit Platform engine runs: Jupiter's,
+/// JUnit 4's, jqwik's and ArchUnit's (`@ArchTest` marks fields as well as methods).
+const TEST_ANNOTATIONS: [&str; 9] = [
+    "org/junit/jupiter/api/Test",
+    "org/junit/jupiter/params/ParameterizedTest",
+    "org/junit/jupiter/api/RepeatedTest",
+    "org/junit/jupiter/api/TestFactory",
+    "org/junit/jupiter/api/TestTemplate",
+    "org/junit/Test",
+    "net/jqwik/api/Property",
+    "net/jqwik/api/Example",
+    "com/tngtech/archunit/junit/ArchTest",
+];
+
+/// Class annotations that make the class itself one an engine runs, with no test member of its own:
+/// a nested Jupiter class, a platform suite, a JUnit 4 runner.
+pub const CLASS_TEST_ANNOTATIONS: [&str; 3] = [
+    "org/junit/jupiter/api/Nested",
+    "org/junit/platform/suite/api/Suite",
+    "org/junit/runner/RunWith",
+];
+
+/// Library supertypes whose subclasses are tests with no annotated member: Kotest specs and
+/// JUnit 3 test cases.
+pub const TEST_BASES: [&str; 2] = ["io/kotest/core/spec/", "junit/framework/TestCase"];
 
 const RESOURCE_METHODS: [&str; 5] = [
     "getResource",
@@ -120,7 +150,8 @@ pub fn parse(bytes: &[u8]) -> Result<ClassFile> {
         }
     }
 
-    r.take(2)?; // access flags
+    let access = r.u16()?;
+    let is_abstract = access & 0x0600 != 0; // ACC_INTERFACE | ACC_ABSTRACT
     let name = class_name(&pool, r.u16()?)?.to_string();
     let mut supers = Vec::new();
     // `java/lang/Object` itself has no superclass: index 0.
@@ -131,14 +162,21 @@ pub fn parse(bytes: &[u8]) -> Result<ClassFile> {
     for _ in 0..r.u16()? {
         supers.push(class_name(&pool, r.u16()?)?.to_string());
     }
+    // Fields, then methods: their names and descriptors are already in the pool; only their
+    // annotations are read, for the ones a test engine runs.
+    let mut declares_tests = false;
     for _ in 0..2 {
-        // fields, then methods: skipped, their names and descriptors are already in the pool
         for _ in 0..r.u16()? {
             r.take(6)?;
             for _ in 0..r.u16()? {
-                r.take(2)?;
+                let attribute = utf8(&pool, r.u16()?)?;
                 let len = r.u32()? as usize;
-                r.take(len)?;
+                let body = r.take(len)?;
+                if attribute == "RuntimeVisibleAnnotations" {
+                    declares_tests |= class_annotations(body, &pool)?
+                        .iter()
+                        .any(|a| TEST_ANNOTATIONS.contains(&a.as_str()));
+                }
             }
         }
     }
@@ -162,6 +200,8 @@ pub fn parse(bytes: &[u8]) -> Result<ClassFile> {
         supers,
         loads_resources,
         inside_a_method,
+        is_abstract,
+        declares_tests,
     })
 }
 
@@ -305,6 +345,10 @@ pub mod testkit {
         interfaces: Vec<String>,
         calls: Vec<(String, String)>,
         inside_a_method: bool,
+        superclass: Option<String>,
+        method_annotations: Vec<String>,
+        field_annotations: Vec<String>,
+        is_abstract: bool,
     }
 
     pub fn class(name: &str) -> ClassSpec {
@@ -348,6 +392,34 @@ pub mod testkit {
             self
         }
 
+        /// Extends `name` instead of `java/lang/Object`.
+        pub fn extends(mut self, name: &str) -> Self {
+            self.superclass = Some(name.to_string());
+            self
+        }
+
+        /// Annotates its one method with JUnit's `@Test`.
+        pub fn with_a_test(self) -> Self {
+            self.method_annotated("org/junit/jupiter/api/Test")
+        }
+
+        /// Annotates its one method with `annotation`.
+        pub fn method_annotated(mut self, annotation: &str) -> Self {
+            self.method_annotations.push(annotation.to_string());
+            self
+        }
+
+        /// Adds one field, annotated with `annotation`.
+        pub fn field_annotated(mut self, annotation: &str) -> Self {
+            self.field_annotations.push(annotation.to_string());
+            self
+        }
+
+        pub fn abstract_class(mut self) -> Self {
+            self.is_abstract = true;
+            self
+        }
+
         pub fn name(&self) -> &str {
             &self.name
         }
@@ -356,6 +428,7 @@ pub mod testkit {
             let mut pool = Pool::default();
             let this = pool.class(&self.name);
             let object = pool.class("java/lang/Object");
+            let superclass = self.superclass.as_deref().map_or(object, |s| pool.class(s));
             pool.long(42);
             let interfaces: Vec<u16> = self.interfaces.iter().map(|i| pool.class(i)).collect();
             for r in &self.refs {
@@ -374,6 +447,23 @@ pub mod testkit {
             let method_name = pool.utf8("m");
             let method_descriptor = pool.utf8("()V");
             let deprecated = pool.utf8("Deprecated");
+            let annotations_name = pool.utf8("RuntimeVisibleAnnotations");
+            let mut method_annotations = Vec::new();
+            push16(
+                &mut method_annotations,
+                self.method_annotations.len() as u16,
+            );
+            for a in &self.method_annotations {
+                push16(&mut method_annotations, pool.utf8(&format!("L{a};")));
+                push16(&mut method_annotations, 0);
+            }
+
+            let mut field_annotations = Vec::new();
+            push16(&mut field_annotations, self.field_annotations.len() as u16);
+            for a in &self.field_annotations {
+                push16(&mut field_annotations, pool.utf8(&format!("L{a};")));
+                push16(&mut field_annotations, 0);
+            }
 
             let mut annotations = Vec::new();
             push16(&mut annotations, self.annotations.len() as u16);
@@ -392,27 +482,43 @@ pub mod testkit {
                 push16(&mut annotations, pool.utf8("Lkit/Nested;"));
                 push16(&mut annotations, 0);
             }
-            let annotations_name = pool.utf8("RuntimeVisibleAnnotations");
             let enclosing_name = pool.utf8("EnclosingMethod");
 
             let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
             push16(&mut out, pool.next);
             out.extend(&pool.bytes);
-            push16(&mut out, 0x0021);
+            push16(&mut out, if self.is_abstract { 0x0421 } else { 0x0021 });
             push16(&mut out, this);
-            push16(&mut out, object);
+            push16(&mut out, superclass);
             push16(&mut out, interfaces.len() as u16);
             for interface in interfaces {
                 push16(&mut out, interface);
             }
-            push16(&mut out, 0); // fields
+            if self.field_annotations.is_empty() {
+                push16(&mut out, 0); // fields
+            } else {
+                push16(&mut out, 1); // fields
+                push16(&mut out, 1);
+                push16(&mut out, method_name);
+                push16(&mut out, method_descriptor);
+                push16(&mut out, 1);
+                push16(&mut out, annotations_name);
+                out.extend((field_annotations.len() as u32).to_be_bytes());
+                out.extend(field_annotations);
+            }
             push16(&mut out, 1); // methods
             push16(&mut out, 1);
             push16(&mut out, method_name);
             push16(&mut out, method_descriptor);
-            push16(&mut out, 1);
+            let method_attributes = 1 + u16::from(!self.method_annotations.is_empty());
+            push16(&mut out, method_attributes);
             push16(&mut out, deprecated);
             out.extend(0u32.to_be_bytes());
+            if !self.method_annotations.is_empty() {
+                push16(&mut out, annotations_name);
+                out.extend((method_annotations.len() as u32).to_be_bytes());
+                out.extend(method_annotations);
+            }
             let has_annotations = !self.annotations.is_empty();
             push16(
                 &mut out,
@@ -549,6 +655,37 @@ mod tests {
         let c = parse(&spec.inside_a_method().bytes()).unwrap();
         assert!(c.inside_a_method);
         assert_eq!(c.annotations, ["a/Anno"]);
+    }
+
+    #[test]
+    fn tells_test_methods_and_abstract_classes() {
+        let plain = parse(&class("a/T").bytes()).unwrap();
+        assert!(!plain.declares_tests && !plain.is_abstract);
+        for annotation in TEST_ANNOTATIONS {
+            let c = parse(&class("a/T").method_annotated(annotation).bytes()).unwrap();
+            assert!(c.declares_tests, "{annotation}");
+        }
+        let other = parse(&class("a/T").method_annotated("a/Anno").bytes()).unwrap();
+        assert!(!other.declares_tests);
+        let rule = parse(
+            &class("a/T")
+                .field_annotated("com/tngtech/archunit/junit/ArchTest")
+                .bytes(),
+        )
+        .unwrap();
+        assert!(rule.declares_tests);
+        let field = parse(&class("a/T").field_annotated("a/Anno").bytes()).unwrap();
+        assert!(!field.declares_tests);
+        let base = parse(
+            &class("a/T")
+                .abstract_class()
+                .extends("a/Base")
+                .with_a_test()
+                .bytes(),
+        )
+        .unwrap();
+        assert!(base.is_abstract && base.declares_tests);
+        assert_eq!(base.supers, ["a/Base"]);
     }
 
     #[test]

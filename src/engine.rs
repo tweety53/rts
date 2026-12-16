@@ -330,6 +330,31 @@ fn remember(
     Ok(())
 }
 
+/// What `prepare`, `analyze` and `select` leave: the stale units, or the build's failing exit code.
+pub enum Selected {
+    Failed(i32),
+    Ready(Box<dyn Analysis>, Vec<Stale>),
+}
+
+/// The shared first half of `run` and `select`: build when asked, analyze the fresh outputs and
+/// pick the stale units.
+pub fn prepare_and_select(
+    stack: &dyn Stack,
+    state_path: &Path,
+    scope: &str,
+    prepare: bool,
+) -> Result<Selected> {
+    if prepare {
+        let code = stack.prepare()?;
+        if code != 0 {
+            return Ok(Selected::Failed(code));
+        }
+    }
+    let analysis = stack.analyze()?;
+    let stale = select(&*analysis, &State::load(state_path)?, scope)?;
+    Ok(Selected::Ready(analysis, stale))
+}
+
 /// The whole loop: prepare, analyze, select, run only the stale units, record.
 ///
 /// Every step reports through `emit`. Returns the exit code to finish with: the build or test
@@ -341,14 +366,10 @@ pub fn run(
     prepare: bool,
     emit: &mut dyn FnMut(Value),
 ) -> Result<i32> {
-    if prepare {
-        let code = stack.prepare()?;
-        if code != 0 {
-            return Ok(code);
-        }
-    }
-    let analysis = stack.analyze()?;
-    let stale = select(&*analysis, &State::load(state_path)?, scope)?;
+    let (analysis, stale) = match prepare_and_select(stack, state_path, scope, prepare)? {
+        Selected::Failed(code) => return Ok(code),
+        Selected::Ready(analysis, stale) => (analysis, stale),
+    };
     emit(report::selection(stack.name(), &*analysis, &stale, false));
     if stale.is_empty() {
         return Ok(0);
@@ -450,6 +471,32 @@ mod tests {
 
         assert_eq!((recorded.green, recorded.absent), (2, 1));
         assert!(select(&analysis, &state, "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_test_helper_class_is_never_recorded_absent() {
+        use crate::jvm::testkit::{Project, class};
+
+        let p = Project::new();
+        p.main(class("app/A"));
+        p.test(class("app/Helper").refs(&["app/A"]))
+            .test(class("app/ATest").refs(&["app/Helper"]).with_a_test());
+        let model = p.model();
+        let mut state = State::default();
+
+        assert_eq!(names(&select(&model, &state, "").unwrap()), ["app.ATest"]);
+        let recorded = record(
+            &model,
+            &mut state,
+            "",
+            &results(&[("app.ATest", passed())]),
+            &HashMap::new(),
+            None,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!((recorded.green, recorded.absent), (1, 0));
     }
 
     #[test]
@@ -1243,6 +1290,49 @@ mod tests {
             0
         );
         assert_eq!(*fixed.executed.borrow(), [["a", "helper"]]);
+    }
+
+    #[test]
+    fn select_prepares_like_run_unless_told_not_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut stale_after = analysis();
+        stale_after.set("a", "inputs", "changed");
+        let stack = FakeStack {
+            analysis: analysis(),
+            after_prepare: Some(stale_after),
+            ..FakeStack::default()
+        };
+        State::update(&state, |st| seed(&stack.analysis, st, "s")).unwrap();
+
+        let units = |selected: Selected| match selected {
+            Selected::Ready(_, stale) => stale.into_iter().map(|s| s.unit).collect::<Vec<_>>(),
+            Selected::Failed(code) => panic!("build failed with {code}"),
+        };
+        let before = units(prepare_and_select(&stack, &state, "s", false).unwrap());
+        assert_eq!(stack.prepared.get(), 0);
+        assert!(before.is_empty());
+
+        let after = units(prepare_and_select(&stack, &state, "s", true).unwrap());
+        assert_eq!(stack.prepared.get(), 1);
+        assert_eq!(after, ["a"]);
+
+        let mut out = Vec::new();
+        run(&stack, &state, "s", true, &mut |v| out.push(v)).unwrap();
+        assert_eq!(*stack.executed.borrow(), [["a"]]);
+    }
+
+    #[test]
+    fn select_stops_when_the_build_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let stack = FakeStack {
+            prepare_exit: 3,
+            ..stack(&[])
+        };
+        assert!(matches!(
+            prepare_and_select(&stack, &dir.path().join("state.json"), "s", true).unwrap(),
+            Selected::Failed(3)
+        ));
     }
 
     #[test]

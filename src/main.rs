@@ -92,10 +92,13 @@ enum Command {
         #[arg(long)]
         no_prepare: bool,
     },
-    /// Print which units are stale and why. Needs current build outputs.
+    /// Build, then print which units are stale and why.
     Select {
         #[command(flatten)]
         store: Store,
+        /// Skip the build step; the build outputs on disk must already be current.
+        #[arg(long)]
+        no_prepare: bool,
         /// Write the stale units here, as lines of the stack's own test filter.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -182,11 +185,16 @@ fn execute(stack: &dyn Stack, command: Command) -> Result<i32> {
         }
         Command::Select {
             store,
+            no_prepare,
             out,
             explain,
         } => {
-            let analysis = stack.analyze()?;
-            let stale = engine::select(&*analysis, &State::load(&store.state)?, &scope(&store))?;
+            let (analysis, stale) =
+                match engine::prepare_and_select(stack, &store.state, &scope(&store), !no_prepare)?
+                {
+                    engine::Selected::Failed(code) => return Ok(code),
+                    engine::Selected::Ready(analysis, stale) => (analysis, stale),
+                };
             if let Some(out) = out {
                 fs::write(&out, engine::filter(stack, &stale))
                     .with_context(|| format!("writing {}", out.display()))?;
@@ -243,4 +251,37 @@ fn execute(stack: &dyn Stack, command: Command) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stack::testkit::FakeStack;
+
+    /// The commands alone, without a stack's project options.
+    #[derive(Parser)]
+    struct Commands {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    fn prepares(args: &[&str]) -> u32 {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut argv = vec!["rts"];
+        argv.extend(args);
+        argv.extend(["--state", state.to_str().unwrap()]);
+        let command = Commands::try_parse_from(argv).unwrap().command;
+        let stack = FakeStack::default();
+        assert_eq!(execute(&stack, command).unwrap(), 0);
+        stack.prepared.get()
+    }
+
+    #[test]
+    fn select_and_run_build_first_unless_told_not_to() {
+        assert_eq!(prepares(&["select"]), 1);
+        assert_eq!(prepares(&["select", "--no-prepare"]), 0);
+        assert_eq!(prepares(&["run"]), 1);
+        assert_eq!(prepares(&["run", "--no-prepare"]), 0);
+    }
 }
