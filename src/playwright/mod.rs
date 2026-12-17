@@ -6,6 +6,7 @@
 //! writes down which of its functions each test ran. The source map names their files.
 
 mod declarations;
+mod functions;
 mod model;
 mod report;
 mod sourcemap;
@@ -23,7 +24,8 @@ use clap::Args;
 use crate::scratch::Scratch;
 use crate::stack::{Analysis, Execution, Stack, UnitResult};
 use declarations::Declarations;
-use model::{FRONTEND, Model};
+use functions::Functions;
+use model::{FUNCTION, Model};
 use sourcemap::SourceMap;
 use wasm::Instrumented;
 
@@ -127,7 +129,7 @@ impl Playwright {
     }
 
     /// Instruments the app's build: what comes from the frontend's own files gets a slot.
-    fn instrument(&self) -> Result<(Vec<u8>, Instrumented)> {
+    fn instrument(&self) -> Result<App> {
         let (wasm, map_file) = self.build_files()?;
         let original = fs::read(&wasm).with_context(|| format!("reading {}", wasm.display()))?;
         let map = fs::read_to_string(&map_file)
@@ -156,10 +158,18 @@ impl Playwright {
         let named = |function: &str| declarations.files_of(function);
         let instrumented = wasm::instrument(&original, &map, &own, &named)
             .with_context(|| format!("instrumenting {}", wasm.display()))?;
-        Ok((original, instrumented))
+        let slotted: HashSet<u32> = instrumented.slot_functions.iter().copied().collect();
+        let functions = Functions::read(original, &|i| slotted.contains(&i), &|name| {
+            declarations.in_project(name)
+        })?;
+        Ok(App {
+            instrumented,
+            functions,
+        })
     }
 
-    /// The frontend's files as git sees them (tracked, or new and not ignored).
+    /// The frontend's files as git sees them (tracked, or new and not ignored), or every file
+    /// outside build and tool directories when the frontend is not a git checkout (an export).
     fn frontend_files(&self) -> Result<Vec<String>> {
         let out = Command::new("git")
             .current_dir(&self.frontend)
@@ -170,11 +180,14 @@ impl Playwright {
                 "--others",
                 "--exclude-standard",
             ])
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::null())
             .output()
             .context("starting git")?;
         if !out.status.success() {
-            bail!("git ls-files failed in {}", self.frontend.display());
+            return Ok(crate::hash::walk(&self.frontend, true)?
+                .into_iter()
+                .map(|(rel, _)| rel)
+                .collect());
         }
         Ok(String::from_utf8_lossy(&out.stdout)
             .split('\0')
@@ -209,8 +222,8 @@ impl Playwright {
         }
         let (wasm, _) = self.build_files()?;
         let built = fs::metadata(&wasm)?.modified()?;
-        let (_, instrumented) = self.instrument()?;
-        let dirs = source_sets(&instrumented.files);
+        let app = self.instrument()?;
+        let dirs = source_sets(&app.instrumented.files);
         for file in self.frontend_files()? {
             if !dirs.iter().any(|d| file.starts_with(d.as_str())) {
                 continue;
@@ -335,11 +348,34 @@ fn unwatched(files: &[String], attributed: &HashSet<&str>, dirs: &BTreeSet<Strin
         .collect()
 }
 
+/// The app's build, instrumented, and the keys of its functions.
+struct App {
+    instrumented: Instrumented,
+    functions: Functions,
+}
+
+impl App {
+    /// What a test that ran these slots used: the stable names of their functions. `None` when
+    /// one has no stable name: then nothing can tell when the test has to run again.
+    fn inputs(&self, slots: &[u32]) -> Result<Option<Vec<String>>> {
+        let mut inputs = Vec::new();
+        for index in self.instrumented.functions_of(slots)? {
+            let Some(key) = self.functions.key_of(index) else {
+                return Ok(None);
+            };
+            inputs.push(format!("{FUNCTION}{key}"));
+        }
+        inputs.sort();
+        inputs.dedup();
+        Ok(Some(inputs))
+    }
+}
+
 /// A unit's result from the report and the slots its pages ran.
 fn result(
     test: &report::Test,
     ran: Option<&BTreeSet<u32>>,
-    app: Option<&Instrumented>,
+    app: Option<&App>,
 ) -> Result<Option<UnitResult>> {
     let passed = match test.status.as_deref() {
         Some("expected") => true,
@@ -351,12 +387,7 @@ fn result(
         // nothing to tell when it has to run again.
         (Some(slots), Some(app)) if !slots.is_empty() => {
             let slots: Vec<u32> = slots.iter().copied().collect();
-            Some(
-                app.files_of(&slots)?
-                    .into_iter()
-                    .map(|f| format!("{FRONTEND}{f}"))
-                    .collect(),
-            )
+            app.inputs(&slots)?
         }
         _ => None,
     };
@@ -399,18 +430,16 @@ impl Stack for Playwright {
         if errors || !out.status.success() {
             bail!("playwright test --list failed in {}", self.root.display());
         }
-        let (_, app) = self.instrument()?;
-        let attributed: HashSet<&str> = app.files.iter().map(String::as_str).collect();
-        let unwatched = unwatched(
-            &self.frontend_files()?,
-            &attributed,
-            &source_sets(&app.files),
-        );
+        let app = self.instrument()?;
+        let files = &app.instrumented.files;
+        let attributed: HashSet<&str> = files.iter().map(String::as_str).collect();
+        let unwatched = unwatched(&self.frontend_files()?, &attributed, &source_sets(files));
         Ok(Box::new(Model::build(
             &self.root,
             &self.frontend,
             listed,
             &unwatched,
+            app.functions,
         )?))
     }
 
@@ -428,14 +457,14 @@ impl Stack for Playwright {
         let app = if watch.is_empty() {
             None
         } else {
-            let (original, app) = self.instrument()?;
-            fs::write(scratch.path().join("original.wasm"), &original)?;
-            fs::write(scratch.path().join("app.wasm"), &app.wasm)?;
+            let app = self.instrument()?;
+            fs::write(scratch.path().join("original.wasm"), app.functions.wasm())?;
+            fs::write(scratch.path().join("app.wasm"), &app.instrumented.wasm)?;
             eprintln!(
                 "rts: watching {} of the app's {} functions, from {} files",
-                app.slots.len(),
-                app.functions,
-                app.files.len()
+                app.instrumented.slots.len(),
+                app.instrumented.functions,
+                app.instrumented.files.len()
             );
             command.env(HITS_DIR, scratch.path());
             Some(app)
@@ -577,12 +606,25 @@ mod tests {
     }
 
     #[test]
-    fn a_green_test_is_remembered_with_the_files_it_ran_and_only_then() {
-        let app = Instrumented {
-            wasm: Vec::new(),
-            slots: vec![vec![0], vec![0, 1]],
-            files: vec!["src/A.kt".into(), "src/B.kt".into()],
-            functions: 2,
+    fn a_green_test_is_remembered_with_the_functions_it_ran_and_only_then() {
+        let functions = [
+            ("app.a", wasm::tests::body(&[0x01])),
+            ("app.b", wasm::tests::body(&[0x01])),
+        ];
+        let app = App {
+            instrumented: Instrumented {
+                wasm: Vec::new(),
+                slots: vec![vec![0], vec![0, 1]],
+                files: vec!["src/A.kt".into(), "src/B.kt".into()],
+                slot_functions: vec![0, 1],
+                functions: 2,
+            },
+            functions: Functions::read(
+                wasm::tests::module_with(&functions, &[]),
+                &|_| true,
+                &|_| false,
+            )
+            .unwrap(),
         };
         let test = |status: &str| report::Test {
             unit: "[p] › a.spec.ts › t".into(),
@@ -596,7 +638,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(green.passed);
-        assert_eq!(green.inputs.unwrap(), ["fe:src/A.kt", "fe:src/B.kt"]);
+        assert_eq!(green.inputs.unwrap(), ["fn:app.a", "fn:app.b"]);
 
         let api_only = result(&test("expected"), Some(&BTreeSet::new()), Some(&app))
             .unwrap()

@@ -35,7 +35,8 @@ over the listed specs. A unit tagged `@smoke` has the kind `smoke`; the others a
 
 Paths in a key are relative to their repository's root and named per repository (`pw:` for the
 Playwright checkout, `fe:` for the frontend), so worktrees share results when the contents match.
-No commit ever enters a key. A repository without a worktree is read from its main checkout's
+Functions are named by their names in the build (`fn:`), never by their place in it. No commit
+ever enters a key. A repository without a worktree is read from its main checkout's
 working tree, uncommitted changes included.
 
 1. **Derived components**:
@@ -60,10 +61,51 @@ working tree, uncommitted changes included.
    every page (on `pagehide` too, so reloads lose nothing) and writes
    `hits/<testId>-<retry>.json` per test. A test whose pages never got the instrumented build
    (the served app is another build, or an API-only test) has no hits.
-4. **Observed component** `frontend`: the files of the slots the test ran, by content.
+4. **Observed components** `fn <name>`, one per function of the app the test ran, each the
+   function's key in the current build (`src/playwright/functions.rs`, below), or `missing`
+   when the build has no function by that name. A stale test's reasons name the functions that
+   changed, so `select --explain` shows them.
 
 A green test is remembered only with hits. One that ran nothing of the app (an API-only test)
 runs every time, as does one that never ran.
+
+## Function keys
+
+A test's observed inputs are the names of the functions it ran (`fn:<name>`). A function is
+found again in another build by its name in the name section; when several functions share a
+name (lambdas, overloads), by the name and the first 12 characters of its key
+(`Foo$lambda.invoke ~1a2b3c4d5e6f`). Such a function whose code changes is `missing` in the new
+build, which counts as changed, as does any function whose name is gone. The key is a hash of
+the function's own type and its body read operator by operator, with every reference by index
+replaced by what it stands for:
+
+| Reference | Replaced by |
+|-----------|-------------|
+| function (`call`, `return_call`, `ref.func`) | its name, or an import's `module.field` |
+| global (`global.get`, `global.set`) | its name, or an import's `module.field` |
+| type (struct, array, function, block, reference types) | its name in the name section when no other type has it, else a hash of its structure with the types it refers to replaced the same way, three levels deep |
+| data segment (`array.new_data`, `memory.init`, …) | a hash of the segment's bytes |
+| tag (`throw`, `catch`) | its name, or an import's `module.field` |
+| string literal id (the `i32.const` before `global.get <literal>; call _stringLiteral…`) | dropped: the id is the literal's place in the module's pool, the global names the literal |
+
+Not normalized: locals, labels, struct field numbers, alignments, offsets, tables, element
+segments and other constants. They say what the code does, not where something else landed. A
+reference with nothing stable to name it (an unnamed function or global, an element segment)
+keeps its index, so a shift makes the function count as changed. A body the reader cannot decode
+is keyed by its bytes. Unknown counts as changed, never as the same.
+
+**Callees.** The key takes in the keys of the functions the body calls that have no slot but
+belong to a package of the frontend (the compiler's code, `$lambda`, coroutine state machines
+it did not place): their change shows in their callers. Callees with a slot are left out (if one
+ran it is a hit of its own; if not, it does not matter), and so is library code: the build files
+that pin libraries are watched as files. A cycle names the function it comes back to instead of
+following it.
+
+What stays file-level: `spec`, `baselines` and `frontend-unwatched` (resources, constants and
+declarations without code, build files).
+
+Two builds of the same commit from separate `git archive` exports gave byte-identical wasm, so
+every function keeps its key.
 
 ## Checks before a run
 
@@ -83,9 +125,16 @@ than the wasm build: the dev server would serve code the observation does not de
 
 ## Limits
 
-- Granularity is the file: a test depends on every file one of whose functions it ran. Every
-  test runs the app's start-up and shell (entry point, navigation, theme), so a change there
-  runs every test.
+- Granularity is the function, but every test runs the app's start-up and shell (entry point,
+  navigation, theme), so a change to a function there runs every test.
+- Results recorded at one build carry to another only through the functions they share by name:
+  a library upgrade or a rename makes the functions it touches `missing`, and the tests that ran
+  them stale.
+- Code the Kotlin compiler inlines (`inline fun`, `const val`) is part of its callers' bodies; a
+  change to it shows only in the functions it was inlined into, which is right for what ran but
+  says nothing of code the test did not reach.
+- Functions present only in the new build were never watched; a test reaches them only through a
+  caller that changed (the call is part of the caller's body).
 - A `const val` is inlined where it is used, so a change to one in a file that also has code is
   seen only through the tests that ran that code.
 - A generated function whose name says no more than its package (a companion's serializer) has

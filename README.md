@@ -11,7 +11,7 @@ output are the same for every language stack.
 | `jvm` | top-level test class | compiled bytecode, plus the methods a full-application test is seen to run | a Gradle test task | [docs/jvm.md](docs/jvm.md) |
 | `go` | package with tests | `go list`, plus what each run is seen to touch | `go test` | [docs/go.md](docs/go.md) |
 | `graph` | Playwright spec file | a hand-written dependency graph across checkouts (`rts/graph.json`) | `npx playwright test` against a stack already up | [docs/graph.md](docs/graph.md) |
-| `playwright` | one test in one project | the spec's imports and baselines, plus the app's Kotlin files each test is seen to run (instrumented wasm) | `playwright test --test-list` against a running dev server | [docs/playwright.md](docs/playwright.md) |
+| `playwright` | one test in one project | the spec's imports and baselines, plus the code of each app function the test is seen to run (instrumented wasm) | `playwright test --test-list` against a running dev server | [docs/playwright.md](docs/playwright.md) |
 
 ## Install
 

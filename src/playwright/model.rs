@@ -8,14 +8,16 @@
 //! - `frontend-unwatched`: the frontend files no instrumented function comes from (declarations,
 //!   resources, files the build leaves out of the source map) and the frontend's build files.
 //!   They are never watched, so any change to them runs every test;
-//! - `frontend` (observed): the frontend files whose functions the test ran.
+//! - `fn <name>` (observed), one per function of the app the test ran: the function's key in
+//!   the current build (`functions`), `missing` when the build has no function of that name.
 //!
 //! Paths in a key are named per repository (`pw:`, `fe:`) and relative to its root, so every
 //! worktree of the two repositories shares results when the contents match.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -23,10 +25,13 @@ use serde_json::{Value, json};
 use crate::hash::{Digest, Hashes, walk};
 use crate::stack::{Analysis, Components};
 
+use super::functions::Functions;
 use super::report::Test;
 
-/// What names a frontend file among a unit's observed inputs.
-pub const FRONTEND: &str = "fe:";
+/// What names a frontend file in a key.
+const FRONTEND: &str = "fe:";
+/// What names a function of the app among a unit's observed inputs.
+pub const FUNCTION: &str = "fn:";
 const PLAYWRIGHT: &str = "pw:";
 
 /// Files of the Playwright checkout every test depends on besides its spec.
@@ -40,8 +45,10 @@ pub struct Model {
     spec_parts: HashMap<String, (String, String)>,
     unwatched: String,
     unwatched_count: usize,
-    frontend: PathBuf,
-    hashes: Hashes,
+    functions: Functions,
+    /// Component names, one per function, kept for the life of the program as components
+    /// are named by `&'static str`.
+    names: RefCell<HashMap<String, &'static str>>,
 }
 
 impl Model {
@@ -52,6 +59,7 @@ impl Model {
         frontend: &Path,
         listed: Vec<Test>,
         unwatched: &[String],
+        functions: Functions,
     ) -> Result<Model> {
         let hashes = Hashes::default();
         let mut setup = BTreeSet::new();
@@ -101,8 +109,8 @@ impl Model {
             spec_parts,
             unwatched: digest(frontend, FRONTEND, unwatched.iter(), &hashes)?,
             unwatched_count: unwatched.len(),
-            frontend: frontend.to_path_buf(),
-            hashes,
+            functions,
+            names: RefCell::new(HashMap::new()),
         })
     }
 }
@@ -130,7 +138,7 @@ fn digest<'a>(
 
 impl Analysis for Model {
     fn id(&self) -> &'static str {
-        "playwright-1"
+        "playwright-2"
     }
 
     fn units(&self) -> &[String] {
@@ -164,17 +172,22 @@ impl Analysis for Model {
         inputs: &[String],
         _shared: &[&[String]],
     ) -> Result<Components> {
-        let mut files = Vec::new();
+        let mut parts = Components::new();
+        let mut names = self.names.borrow_mut();
         for input in inputs {
-            let Some(file) = input.strip_prefix(FRONTEND) else {
+            let Some(function) = input.strip_prefix(FUNCTION) else {
                 bail!("an observed input of another stack: {input}");
             };
-            files.push(file.to_string());
+            let name: &'static str = names
+                .entry(function.to_string())
+                .or_insert_with(|| Box::leak(format!("fn {function}").into_boxed_str()));
+            let key = self
+                .functions
+                .hash_of(function)
+                .unwrap_or_else(|| "missing".to_string());
+            parts.insert(name, key);
         }
-        Ok(Components::from([(
-            "frontend",
-            digest(&self.frontend, FRONTEND, files.iter(), &self.hashes)?,
-        )]))
+        Ok(parts)
     }
 
     fn facts(&self, unit: &str) -> Value {
@@ -265,7 +278,9 @@ pub fn normalize(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::wasm::tests::{body, module_with};
     use super::*;
+    use std::path::PathBuf;
 
     fn test(unit: &str, file: &str, tags: &[&str]) -> Test {
         Test {
@@ -314,12 +329,21 @@ mod tests {
     }
 
     fn model(pw: &Path, fe: &Path) -> Model {
+        let functions = [("app.a", body(&[0x01]))];
+        model_with(
+            pw,
+            fe,
+            Functions::read(module_with(&functions, &[]), &|_| true, &|_| false).unwrap(),
+        )
+    }
+
+    fn model_with(pw: &Path, fe: &Path, functions: Functions) -> Model {
         let listed = vec![
             test("[p] › tests/a.spec.ts › one", "tests/a.spec.ts", &["smoke"]),
             test("[p] › tests/a.spec.ts › two", "tests/a.spec.ts", &[]),
             test("[p] › tests/b.spec.ts › three", "tests/b.spec.ts", &[]),
         ];
-        Model::build(pw, fe, listed, &["res/strings.xml".to_string()]).unwrap()
+        Model::build(pw, fe, listed, &["res/strings.xml".to_string()], functions).unwrap()
     }
 
     #[test]
@@ -396,37 +420,36 @@ mod tests {
     }
 
     #[test]
-    fn observed_frontend_files_are_hashed_by_content_wherever_the_checkout_is() {
+    fn observed_functions_are_named_in_the_reasons_and_keyed_by_their_code() {
         let (_dir, pw, fe) = repos();
         let unit = "[p] › tests/a.spec.ts › one";
-        let ran = ["fe:src/A.kt".to_string()];
-        let seen = |m: &Model| m.observed(unit, &ran, &[]).unwrap()["frontend"].clone();
-        let before = seen(&model(&pw, &fe));
+        let ran = ["fn:app.a".to_string()];
+        let build = |a: &[u8], b: &[u8]| {
+            let functions = [("app.a", body(a)), ("app.b", body(b))];
+            Functions::read(module_with(&functions, &[]), &|_| true, &|_| false).unwrap()
+        };
+        let seen = |functions: Functions| {
+            let model = model_with(&pw, &fe, functions);
+            model.observed(unit, &ran, &[]).unwrap()
+        };
+        let before = seen(build(&[0x01], &[0x01]));
+        assert_eq!(before.keys().copied().collect::<Vec<_>>(), ["fn app.a"]);
+        // A function the test did not run changes nothing; one it ran does.
+        assert_eq!(seen(build(&[0x01], &[0x01, 0x01])), before);
+        assert_ne!(seen(build(&[0x01, 0x01], &[0x01])), before);
+        // A function gone from the build is missing, never the same as before.
+        let gone = Functions::read(
+            module_with(&[("app.b", body(&[0x01]))], &[]),
+            &|_| true,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(seen(gone)["fn app.a"], "missing");
 
-        // Another checkout with the same contents gives the same key.
-        let copy = fe.parent().unwrap().join("fe-copy");
-        for file in ["src/A.kt", "src/B.kt", "res/strings.xml"] {
-            fs::create_dir_all(copy.join(file).parent().unwrap()).unwrap();
-            fs::copy(fe.join(file), copy.join(file)).unwrap();
-        }
-        assert_eq!(seen(&model(&pw, &copy)), before);
-        assert_eq!(
-            model(&pw, &copy).components(unit).unwrap(),
-            model(&pw, &fe).components(unit).unwrap()
-        );
-
-        // A file the test did not run changes nothing; one it ran does, and so does its removal.
-        fs::write(fe.join("src/B.kt"), "fun b() = 1").unwrap();
-        assert_eq!(seen(&model(&pw, &fe)), before);
-        fs::write(fe.join("src/A.kt"), "fun a() = 1").unwrap();
-        let changed = seen(&model(&pw, &fe));
-        assert_ne!(changed, before);
-        fs::remove_file(fe.join("src/A.kt")).unwrap();
-        assert_ne!(seen(&model(&pw, &fe)), changed);
-
+        let model = model_with(&pw, &fe, build(&[0x01], &[0x01]));
         assert!(
-            model(&pw, &fe)
-                .observed(unit, &["be:x".to_string()], &[])
+            model
+                .observed(unit, &["fe:src/A.kt".to_string()], &[])
                 .is_err()
         );
     }

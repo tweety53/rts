@@ -35,6 +35,13 @@ impl Declarations {
             .push(path.to_string());
     }
 
+    /// Whether a function of this name is in a package of the project.
+    pub fn in_project(&self, function: &str) -> bool {
+        let plain = &function[..function.find(['<', '$']).unwrap_or(function.len())];
+        let segments: Vec<&str> = plain.trim_end_matches('.').split('.').collect();
+        (1..=segments.len()).any(|end| self.files.contains_key(&segments[..end].join(".")))
+    }
+
     /// The files a function of this name belongs to; empty when the name does not say.
     pub fn files_of(&self, function: &str) -> Vec<String> {
         let plain = &function[..function.find(['<', '$']).unwrap_or(function.len())];
@@ -188,5 +195,7 @@ fun helper() = Profile::class
             Vec::<String>::new()
         );
         assert_eq!(files("androidx.compose.Foo.bar"), Vec::<String>::new());
+        assert!(declarations.in_project("com.acme.domain.Companion.serializer"));
+        assert!(!declarations.in_project("androidx.compose.Foo.bar"));
     }
 }

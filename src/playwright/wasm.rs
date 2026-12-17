@@ -39,32 +39,32 @@ pub struct Instrumented {
     pub slots: Vec<Vec<u32>>,
     /// The project files that some slot came from.
     pub files: Vec<String>,
+    /// Per slot, the index of its function.
+    pub slot_functions: Vec<u32>,
     /// Functions in the module, imported ones included.
     pub functions: usize,
 }
 
 impl Instrumented {
-    /// The project files the functions in these slots came from, sorted. Slots out of range
-    /// are an error: the hits came from another build.
-    pub fn files_of(&self, slots: &[u32]) -> Result<Vec<String>> {
-        let mut files = Vec::new();
-        for &slot in slots {
-            let slot = self
-                .slots
-                .get(slot as usize)
-                .with_context(|| format!("hit slot {slot} is not one this build has"))?;
-            files.extend(slot.iter().map(|&f| self.files[f as usize].clone()));
-        }
-        files.sort();
-        files.dedup();
-        Ok(files)
+    /// The functions of these slots. Slots out of range are an error: the hits came from
+    /// another build.
+    pub fn functions_of(&self, slots: &[u32]) -> Result<Vec<u32>> {
+        slots
+            .iter()
+            .map(|&slot| {
+                self.slot_functions
+                    .get(slot as usize)
+                    .copied()
+                    .with_context(|| format!("hit slot {slot} is not one this build has"))
+            })
+            .collect()
     }
 }
 
 /// One section: its id and where its contents are.
-struct Section {
-    id: u8,
-    contents: Range<usize>,
+pub struct Section {
+    pub id: u8,
+    pub contents: Range<usize>,
 }
 
 /// Instruments every function whose code the source map traces to a source for which `own`
@@ -132,6 +132,7 @@ pub fn instrument(
 
     let memory = memories;
     let mut slots = Vec::new();
+    let mut slot_functions = Vec::new();
     let mut out = HEADER.to_vec();
     let mut memory_added = false;
     let mut functions = imported_functions as usize;
@@ -190,6 +191,7 @@ pub fn instrument(
                     own_files.dedup();
                     let prologue = mark(slots.len() as u32, memory);
                     slots.push(own_files);
+                    slot_functions.push(index);
                     leb(&mut code, (end - start + prologue.len()) as u64);
                     code.extend_from_slice(&wasm[start..ops]);
                     code.extend_from_slice(&prologue);
@@ -213,6 +215,7 @@ pub fn instrument(
         wasm: out,
         slots,
         files,
+        slot_functions,
         functions,
     })
 }
@@ -271,7 +274,7 @@ fn with_one_more(contents: &[u8], count: u32, entry: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The sections of a module, in order.
-fn sections(wasm: &[u8]) -> Result<Vec<Section>> {
+pub fn sections(wasm: &[u8]) -> Result<Vec<Section>> {
     let mut out = Vec::new();
     let mut reader = BinaryReader::new(&wasm[8..], 8);
     while !reader.eof() {
@@ -361,8 +364,57 @@ fn sleb(out: &mut Vec<u8>, mut value: i64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A function body without locals: `ops`, then `end`.
+    pub fn body(ops: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x00];
+        out.extend_from_slice(ops);
+        out.push(0x0b);
+        out
+    }
+
+    /// A module of functions of type `() -> ()` and mutable `i32` globals, all named.
+    pub fn module_with(functions: &[(&str, Vec<u8>)], globals: &[&str]) -> Vec<u8> {
+        let mut m = HEADER.to_vec();
+        write_section(&mut m, 1, &[0x01, 0x60, 0x00, 0x00]);
+        let mut types = vec![functions.len() as u8];
+        types.extend(functions.iter().map(|_| 0x00));
+        write_section(&mut m, 3, &types);
+        let mut global = vec![globals.len() as u8];
+        for _ in globals {
+            global.extend([0x7f, 0x01, 0x41, 0x00, 0x0b]);
+        }
+        write_section(&mut m, 6, &global);
+        let mut code = Vec::new();
+        leb(&mut code, functions.len() as u64);
+        for (_, body) in functions {
+            leb(&mut code, body.len() as u64);
+            code.extend_from_slice(body);
+        }
+        write_section(&mut m, CODE, &code);
+        let mut names = name_bytes("name");
+        for (id, list) in [
+            (1u8, functions.iter().map(|f| f.0).collect::<Vec<_>>()),
+            (7, globals.to_vec()),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
+            let mut map = Vec::new();
+            leb(&mut map, list.len() as u64);
+            for (i, name) in list.iter().enumerate() {
+                leb(&mut map, i as u64);
+                map.extend(name_bytes(name));
+            }
+            names.push(id);
+            leb(&mut names, map.len() as u64);
+            names.extend(map);
+        }
+        write_section(&mut m, CUSTOM, &names);
+        m
+    }
 
     /// A module importing a memory, with two functions of type `() -> ()` and a name section.
     /// The first body sits at file offset `FIRST_BODY`, the second right after it.
@@ -430,8 +482,8 @@ mod tests {
         assert_eq!(by_name.files, ["shared/src/A.kt", "shared/src/G.kt"]);
         assert_eq!(by_name.slots, [vec![0], vec![0, 1]]);
         assert_eq!(out.functions, 2);
-        assert_eq!(out.files_of(&[0]).unwrap(), ["shared/src/A.kt"]);
-        assert!(out.files_of(&[1]).is_err());
+        assert_eq!(out.functions_of(&[0]).unwrap(), [0]);
+        assert!(out.functions_of(&[1]).is_err());
 
         let sections = sections(&out.wasm).unwrap();
         let ids: Vec<u8> = sections.iter().map(|s| s.id).collect();
