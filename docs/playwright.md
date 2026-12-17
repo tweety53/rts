@@ -196,5 +196,16 @@ from the build cache would have none of its functions watched.
   same 67 tests at the same build differed in 2.4% of each test's own functions (29 of about
   1,220 on average); a function a test ran only in the recording that was not kept is not part
   of its key.
+- The start-up window ends when the app lands, not when its own reads (prefetch, sync) are done.
+  Ending it at network quiet moved the prefetch out of every key, but also the drawing the
+  landing screen does once its data arrives: a test that lands and takes a screenshot then keeps
+  almost nothing of its own. Measured on 20 specs: a session row's name drawn in upper case
+  failed four tests and two of them were not selected; a crash in the prefetch failed 65 and 57
+  were not selected. So the prefetch, the read cache and the sync stay in most tests' keys, and
+  a change to them runs most tests.
+- What only the harness makes the app run (`window.gymieTagBounds()`, `TagBounds.kt`) stays in
+  every test's key, so a change to it runs every test. Leaving it to the start-up check instead
+  took 16 functions out of every key and changed no commit's selection, while an inverted
+  `covered` flag in it failed 66 tests of which the check ran one.
 - A retried test's attempts count together: their hits are joined, and a test that passed only
   on a retry (`flaky`) counts as failing.
