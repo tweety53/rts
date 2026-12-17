@@ -62,8 +62,11 @@ working tree, uncommitted changes included.
    `hits/<testId>-<retry>.json` per test, in two windows: `startup`, what a page ran until the
    app landed, and `body`, what it ran after. The app has landed once a `screen_*` tag is live in
    `window.gymieTagBounds()`, checked every frame from the page's load: the first screen the app
-   draws, on every load and reload (it is the tag `signIn`'s `expectRoom('home')` waits for). At
-   that moment the set bytes are taken as the start-up and cleared. A page that never lands (no
+   draws, on every load and reload (it is the tag `signIn`'s `expectRoom('home')` waits for). A
+   page may name the screen it lands on (`window.__rtsLandOn`, set by the fixture's `signInAt`,
+   which opens a spec straight on its screen by seeding the app's saved back stack): then only that
+   screen's tag ends the window, since the app draws Home for a frame before it restores the
+   stack. At that moment the set bytes are taken as the start-up and cleared. A page that never lands (no
    screen drawn, frames stopped by a paused `page.clock`) reports all it ran as `body`. A test
    whose pages never got the instrumented build (the served app is another build, or an
    API-only test) has no hits.
@@ -130,6 +133,14 @@ declarations without code, build files).
 Two builds of the same commit from separate `git archive` exports gave byte-identical wasm, so
 every function keeps its key; the second build most likely took the first one's output from the
 Gradle build cache, which is also why checkout paths have to be cut from names.
+
+## Starting on the screen under test
+
+Every test that starts at Home runs Home's code after landing, so a change to Home selects it. A
+spec about one screen can start there instead: the fixture's `signInAt(page, user, routes,
+screen)` seeds the back stack the app restores on load (`gymie.routeStack`, `RouteStackStore.kt`)
+and lands on `screen_<screen>`. Home then runs only for the frame before the restore, which is
+start-up. Specs about navigation or Home itself keep `signIn`, so Home stays covered by them.
 
 ## Checks before a run
 
