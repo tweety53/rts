@@ -88,13 +88,28 @@ struct HitFile {
     titles: Vec<String>,
     /// The instrumented app was served: the test loaded the build rts instrumented.
     served: bool,
+    /// Every slot the test's pages ran.
     slots: Vec<u32>,
+    /// The slots run before the app landed (a `screen_*` tag went live), and after. Absent from
+    /// files of a fixture that does not tell them apart: then all of it counts as after.
+    #[serde(default)]
+    startup: Option<Vec<u32>>,
+    #[serde(default)]
+    body: Option<Vec<u32>>,
+}
+
+/// What a test's pages ran of the app: before they landed (`startup`) and after (`body`). A
+/// page that never landed puts all it ran in `body`.
+#[derive(Debug, Default, PartialEq)]
+pub struct Ran {
+    pub startup: BTreeSet<u32>,
+    pub body: BTreeSet<u32>,
 }
 
 /// The slots every test ran, by unit, from the hit files in `dir`. A test is present only when
 /// one of its attempts was served the instrumented app; its attempts' slots are joined.
-pub fn hits(dir: &Path) -> Result<HashMap<String, BTreeSet<u32>>> {
-    let mut out: HashMap<String, BTreeSet<u32>> = HashMap::new();
+pub fn hits(dir: &Path) -> Result<HashMap<String, Ran>> {
+    let mut out: HashMap<String, Ran> = HashMap::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(out);
     };
@@ -108,9 +123,16 @@ pub fn hits(dir: &Path) -> Result<HashMap<String, BTreeSet<u32>>> {
         let hit: HitFile =
             serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
         if hit.served {
-            out.entry(unit_name(&hit.project, &hit.file, &hit.titles))
-                .or_default()
-                .extend(hit.slots);
+            let ran = out
+                .entry(unit_name(&hit.project, &hit.file, &hit.titles))
+                .or_default();
+            match (hit.startup, hit.body) {
+                (Some(startup), Some(body)) => {
+                    ran.startup.extend(startup);
+                    ran.body.extend(body);
+                }
+                _ => ran.body.extend(hit.slots),
+            }
         }
     }
     Ok(out)
@@ -186,16 +208,21 @@ mod tests {
         write("t", true, "[1,2]");
         write("t", true, "[2,5]");
         write("api", false, "[]");
+        fs::write(
+            dir.path().join("w-0.json"),
+            r#"{"project":"p","file":"tests/a.spec.ts","titles":["g","w"],"served":true,"slots":[1,2,3],"startup":[1,2],"body":[2,3]}"#,
+        )
+        .unwrap();
         fs::write(dir.path().join("notes.txt"), "not a hit file").unwrap();
         let hits = hits(dir.path()).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(
-            hits["[p] › tests/a.spec.ts › g › t"]
-                .iter()
-                .copied()
-                .collect::<Vec<_>>(),
-            [1, 2, 5]
-        );
+        assert_eq!(hits.len(), 2);
+        // A file without windows counts all it ran as after landing.
+        let t = &hits["[p] › tests/a.spec.ts › g › t"];
+        assert!(t.startup.is_empty());
+        assert_eq!(t.body.iter().copied().collect::<Vec<_>>(), [1, 2, 5]);
+        let w = &hits["[p] › tests/a.spec.ts › g › w"];
+        assert_eq!(w.startup.iter().copied().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(w.body.iter().copied().collect::<Vec<_>>(), [2, 3]);
         assert!(super::hits(&dir.path().join("missing")).unwrap().is_empty());
     }
 }

@@ -8,8 +8,12 @@
 //! - `frontend-unwatched`: the frontend files no instrumented function comes from (declarations,
 //!   resources, files the build leaves out of the source map) and the frontend's build files.
 //!   They are never watched, so any change to them runs every test;
-//! - `fn <name>` (observed), one per function of the app the test ran: the function's key in
-//!   the current build (`functions`), `missing` when the build has no function of that name.
+//! - `fn <name>` (observed), one per function of the app the test ran after the app landed: the
+//!   function's key in the current build (`functions`), `missing` when the build has no
+//!   function of that name.
+//!
+//! What tests ran only while the app started is a shared input with a check (`start-up`): when
+//! one of those functions changes, one test that shares it runs, not all of them.
 //!
 //! Paths in a key are named per repository (`pw:`, `fe:`) and relative to its root, so every
 //! worktree of the two repositories shares results when the contents match.
@@ -188,6 +192,22 @@ impl Analysis for Model {
             parts.insert(name, key);
         }
         Ok(parts)
+    }
+
+    /// What the tests ran only while the app started is checked once for all of them: when one
+    /// of those functions changed, or is gone, one test that shares them runs.
+    fn shared_check(&self, inputs: &[String]) -> Result<Option<(&'static str, String)>> {
+        let mut digest = Digest::new();
+        for input in inputs {
+            let Some(function) = input.strip_prefix(FUNCTION) else {
+                bail!("a shared input of another stack: {input}");
+            };
+            let key = self.functions.hash_of(function);
+            digest
+                .field(function)
+                .field(key.as_deref().unwrap_or("missing"));
+        }
+        Ok(Some(("start-up", digest.finish())))
     }
 
     fn facts(&self, unit: &str) -> Value {

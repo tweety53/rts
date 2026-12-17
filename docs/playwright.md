@@ -59,12 +59,34 @@ working tree, uncommitted changes included.
    rts puts the served build (`original.wasm`) and the instrumented copy (`app.wasm`) there; the
    fixture serves the copy in place of a byte-identical original, reads the set bytes back from
    every page (on `pagehide` too, so reloads lose nothing) and writes
-   `hits/<testId>-<retry>.json` per test. A test whose pages never got the instrumented build
-   (the served app is another build, or an API-only test) has no hits.
-4. **Observed components** `fn <name>`, one per function of the app the test ran, each the
-   function's key in the current build (`src/playwright/functions.rs`, below), or `missing`
-   when the build has no function by that name. A stale test's reasons name the functions that
-   changed, so `select --explain` shows them.
+   `hits/<testId>-<retry>.json` per test, in two windows: `startup`, what a page ran until the
+   app landed, and `body`, what it ran after. The app has landed once a `screen_*` tag is live in
+   `window.gymieTagBounds()`, checked every frame from the page's load: the first screen the app
+   draws, on every load and reload (it is the tag `signIn`'s `expectRoom('home')` waits for). At
+   that moment the set bytes are taken as the start-up and cleared. A page that never lands (no
+   screen drawn, frames stopped by a paused `page.clock`) reports all it ran as `body`. A test
+   whose pages never got the instrumented build (the served app is another build, or an
+   API-only test) has no hits.
+4. **Observed components** `fn <name>`, one per function of the app the test ran after landing,
+   each the function's key in the current build (`src/playwright/functions.rs`, below), or
+   `missing` when the build has no function by that name. A stale test's reasons name the
+   functions that changed, so `select --explain` shows them.
+5. **The start-up check.** A function a test ran before landing and never after is not part of
+   its key. The run puts all such functions of all its tests in one shared input
+   (`start-up <hash>`), and `start-up` is its check (`docs/concepts.md`, shared inputs): when one
+   of them changed or is gone, one test that shares it runs, not all of them, and its pass
+   records the check. The rule, per test:
+
+   | Ran before landing | Ran after landing | Keyed |
+   |---|---|---|
+   | yes | yes | to the test (a state holder built at start-up and used later is the test's) |
+   | yes | no | to the start-up check |
+   | no | yes | to the test |
+   | nothing ran after landing (never landed) | | everything to the test |
+
+   A function with no stable name in either window leaves the test unremembered. The trade: a
+   function that only ran at start-up but whose effect a test sees later (an initial value set in
+   a constructor and never set again) is checked by one test, not by the test that sees it.
 
 A green test is remembered only with hits. One that ran nothing of the app (an API-only test)
 runs every time, as does one that never ran.
@@ -113,7 +135,10 @@ Gradle build cache, which is also why checkout paths have to be cut from names.
 
 `run` and `select` (without `--no-prepare`) refuse when a listed spec is missing, when a spec
 imports no fixture that reads `RTS_HITS_DIR`, or when a file of the app's source sets is newer
-than the wasm build: the dev server would serve code the observation does not describe.
+than the wasm build: the dev server would serve code the observation does not describe. They
+also refuse a build whose source map names no file of a module that builds for wasm (its
+`build.gradle.kts` mentions `wasmJs`): Kotlin maps only what it compiled, so a module taken
+from the build cache would have none of its functions watched.
 
 ## Unwatched frontend files
 

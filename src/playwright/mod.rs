@@ -146,9 +146,29 @@ impl Playwright {
         let own = |source: &str| own_source(source) && self.frontend.join(source).is_file();
         // The Kotlin files of the source sets the map names, for what it does not place.
         let mapped: Vec<String> = map.sources.iter().filter(|s| own(s)).cloned().collect();
+        let files = self.frontend_files()?;
+        let web_modules: Vec<String> = files
+            .iter()
+            .filter_map(|f| f.strip_suffix("/build.gradle.kts"))
+            .filter(|m| !m.contains('/'))
+            .filter(|m| {
+                fs::read_to_string(self.frontend.join(m).join("build.gradle.kts"))
+                    .is_ok_and(|text| text.contains("wasmJs"))
+            })
+            .map(String::from)
+            .collect();
+        let missing = unmapped_modules(&web_modules, &mapped);
+        if !missing.is_empty() {
+            bail!(
+                "the source map of {} names no file of module(s) {missing:?}: the build took \
+                 them from a cache and mapped only what it compiled, so their functions cannot \
+                 be watched; rebuild with --no-build-cache after removing their build directories",
+                map_file.display()
+            );
+        }
         let dirs = source_sets(&mapped);
         let mut declarations = Declarations::default();
-        for file in self.frontend_files()? {
+        for file in files {
             if file.ends_with(".kt") && dirs.iter().any(|d| file.starts_with(d.as_str())) {
                 let text = fs::read_to_string(self.frontend.join(&file))
                     .with_context(|| format!("reading {file}"))?;
@@ -310,6 +330,17 @@ fn own_source(source: &str) -> bool {
             .any(|part| part == ".." || part == "build")
 }
 
+/// The modules building for wasm (`modules`, top-level directories) that no mapped file comes
+/// from. A module the source map leaves out would have none of its functions watched, so the
+/// tests would seem not to depend on it.
+fn unmapped_modules(modules: &[String], mapped: &[String]) -> Vec<String> {
+    modules
+        .iter()
+        .filter(|m| !mapped.iter().any(|f| f.starts_with(&format!("{m}/src/"))))
+        .cloned()
+        .collect()
+}
+
 /// The source-set directories (`shared/src/commonMain/`) of these files.
 fn source_sets(files: &[String]) -> BTreeSet<String> {
     files
@@ -371,32 +402,79 @@ impl App {
     }
 }
 
-/// A unit's result from the report and the slots its pages ran.
+/// Which slots a test is keyed on itself, and which only ran while the app started.
+///
+/// A slot that ran after the app landed is the test's own, whether or not it ran before too:
+/// a state holder built at start-up and used again later is caught by the tests that use it.
+/// A slot that ran only before landing is left to the start-up check. A test that ran nothing
+/// after landing (it never landed, or stopped right there) keeps everything as its own.
+fn split(ran: &report::Ran) -> (Vec<u32>, Vec<u32>) {
+    if ran.body.is_empty() {
+        return (ran.startup.iter().copied().collect(), Vec::new());
+    }
+    let own = ran.body.iter().copied().collect();
+    let startup = ran.startup.difference(&ran.body).copied().collect();
+    (own, startup)
+}
+
+/// A unit's result from the report and the slots its pages ran, and the functions it ran only
+/// while the app started (in the notation of its inputs).
 fn result(
     test: &report::Test,
-    ran: Option<&BTreeSet<u32>>,
+    ran: Option<&report::Ran>,
     app: Option<&App>,
-) -> Result<Option<UnitResult>> {
+) -> Result<Option<(UnitResult, Vec<String>)>> {
     let passed = match test.status.as_deref() {
         Some("expected") => true,
         Some("unexpected" | "flaky") => false,
         _ => return Ok(None),
     };
-    let inputs = match (ran, app) {
+    let (own, startup) = ran.map(split).unwrap_or_default();
+    let (inputs, startup) = match app {
         // A test that ran nothing of the app (an API test) is not remembered: there is
-        // nothing to tell when it has to run again.
-        (Some(slots), Some(app)) if !slots.is_empty() => {
-            let slots: Vec<u32> = slots.iter().copied().collect();
-            app.inputs(&slots)?
-        }
-        _ => None,
+        // nothing to tell when it has to run again. Neither is one with a function that has
+        // no stable name.
+        Some(app) if !own.is_empty() => match (app.inputs(&own)?, app.inputs(&startup)?) {
+            (Some(own), Some(startup)) => (Some(own), startup),
+            _ => (None, Vec::new()),
+        },
+        _ => (None, Vec::new()),
     };
-    Ok(Some(UnitResult {
+    let result = UnitResult {
         passed,
         seconds: test.seconds,
         inputs,
         shared: Vec::new(),
-    }))
+    };
+    Ok(Some((result, startup)))
+}
+
+/// The run's start-up: one shared input for every test that ran functions only while the app
+/// started, made of all such functions, so one check stands for all of them.
+fn share_startup(
+    results: &mut HashMap<String, UnitResult>,
+    startup: &HashMap<String, Vec<String>>,
+) -> HashMap<String, Vec<String>> {
+    let mut all: Vec<String> = startup.values().flatten().cloned().collect();
+    all.sort();
+    all.dedup();
+    if all.is_empty() {
+        return HashMap::new();
+    }
+    let mut digest = crate::hash::Digest::new();
+    for input in &all {
+        digest.field(input);
+    }
+    let id = format!("start-up {}", digest.finish());
+    for (unit, functions) in startup {
+        if let Some(result) = results.get_mut(unit)
+            && result.inputs.is_some()
+            && !functions.is_empty()
+        {
+            result.shared = vec![id.clone()];
+        }
+    }
+    HashMap::from([(id, all)])
 }
 
 impl Stack for Playwright {
@@ -485,13 +563,22 @@ impl Stack for Playwright {
         let (tests, errors) = report::tests(&text)?;
         let hits = report::hits(&hits_dir)?;
         let mut results = HashMap::new();
+        let mut startup = HashMap::new();
         let mut unobserved = 0;
         for test in &tests {
             let ran = hits.get(&test.unit).filter(|_| watch.contains(&test.unit));
-            if let Some(outcome) = result(test, ran, app.as_ref())? {
+            if let Some((outcome, ran_at_startup)) = result(test, ran, app.as_ref())? {
                 unobserved += usize::from(outcome.passed && outcome.inputs.is_none());
                 results.insert(test.unit.clone(), outcome);
+                startup.insert(test.unit.clone(), ran_at_startup);
             }
+        }
+        let shared = share_startup(&mut results, &startup);
+        if let Some(functions) = shared.values().next() {
+            eprintln!(
+                "rts: {} function(s) ran only while the app started; one test checks them for all",
+                functions.len()
+            );
         }
         if unobserved > 0 {
             eprintln!(
@@ -502,7 +589,7 @@ impl Stack for Playwright {
             exit,
             complete: !errors && (exit == 0 || exit == 1),
             results,
-            shared: HashMap::new(),
+            shared,
         })
     }
 
@@ -564,6 +651,18 @@ mod tests {
     }
 
     #[test]
+    fn a_wasm_module_the_map_leaves_out_is_named() {
+        let modules = ["shared".to_string(), "webApp".to_string()];
+        let mapped = ["webApp/src/wasmJsMain/kotlin/Main.kt".to_string()];
+        assert_eq!(unmapped_modules(&modules, &mapped), ["shared"]);
+        let all = [
+            mapped[0].clone(),
+            "shared/src/commonMain/kotlin/A.kt".to_string(),
+        ];
+        assert!(unmapped_modules(&modules, &all).is_empty());
+    }
+
+    #[test]
     fn own_sources_are_relative_and_not_generated() {
         assert!(own_source("shared/src/commonMain/kotlin/A.kt"));
         assert!(!own_source("shared/build/generated/Res.kt"));
@@ -605,19 +704,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_green_test_is_remembered_with_the_functions_it_ran_and_only_then() {
-        let functions = [
-            ("app.a", wasm::tests::body(&[0x01])),
-            ("app.b", wasm::tests::body(&[0x01])),
-        ];
-        let app = App {
+    fn app_of(names: &[&str]) -> App {
+        let functions: Vec<(&str, Vec<u8>)> = names
+            .iter()
+            .map(|n| (*n, wasm::tests::body(&[0x01])))
+            .collect();
+        App {
             instrumented: Instrumented {
                 wasm: Vec::new(),
-                slots: vec![vec![0], vec![0, 1]],
-                files: vec!["src/A.kt".into(), "src/B.kt".into()],
-                slot_functions: vec![0, 1],
-                functions: 2,
+                slots: names.iter().map(|_| vec![0]).collect(),
+                files: vec!["src/A.kt".into()],
+                slot_functions: (0..names.len() as u32).collect(),
+                functions: names.len(),
             },
             functions: Functions::read(
                 wasm::tests::module_with(&functions, &[]),
@@ -625,55 +723,105 @@ mod tests {
                 &|_| false,
             )
             .unwrap(),
-        };
-        let test = |status: &str| report::Test {
+        }
+    }
+
+    fn ran(startup: &[u32], body: &[u32]) -> report::Ran {
+        report::Ran {
+            startup: startup.iter().copied().collect(),
+            body: body.iter().copied().collect(),
+        }
+    }
+
+    fn test(status: &str) -> report::Test {
+        report::Test {
             unit: "[p] › a.spec.ts › t".into(),
             file: "a.spec.ts".into(),
             tags: Vec::new(),
             status: Some(status.into()),
             seconds: 2.0,
-        };
-        let ran = BTreeSet::from([0, 1]);
-        let green = result(&test("expected"), Some(&ran), Some(&app))
+        }
+    }
+
+    #[test]
+    fn a_green_test_is_remembered_with_the_functions_it_ran_and_only_then() {
+        let app = app_of(&["app.a", "app.b"]);
+        let both = ran(&[], &[0, 1]);
+        let (green, startup) = result(&test("expected"), Some(&both), Some(&app))
             .unwrap()
             .unwrap();
         assert!(green.passed);
         assert_eq!(green.inputs.unwrap(), ["fn:app.a", "fn:app.b"]);
+        assert!(startup.is_empty());
 
-        let api_only = result(&test("expected"), Some(&BTreeSet::new()), Some(&app))
+        let inputs = |ran: Option<&report::Ran>, app: Option<&App>| {
+            result(&test("expected"), ran, app)
+                .unwrap()
+                .unwrap()
+                .0
+                .inputs
+        };
+        assert_eq!(inputs(Some(&ran(&[], &[])), Some(&app)), None);
+        assert_eq!(inputs(None, Some(&app)), None);
+        assert_eq!(inputs(Some(&both), None), None);
+        for failed in ["flaky", "unexpected"] {
+            let outcome = result(&test(failed), Some(&both), Some(&app));
+            assert!(!outcome.unwrap().unwrap().0.passed);
+        }
+        assert_eq!(
+            result(&test("skipped"), Some(&both), Some(&app)).unwrap(),
+            None
+        );
+        assert!(result(&test("expected"), Some(&ran(&[], &[7])), Some(&app)).is_err());
+    }
+
+    #[test]
+    fn only_what_ran_before_landing_and_never_after_is_left_to_the_start_up_check() {
+        // Slot 0 ran only at start-up, 1 at start-up and again later, 2 only later.
+        assert_eq!(split(&ran(&[0, 1], &[1, 2])), (vec![1, 2], vec![0]));
+        // Nothing after landing (the test never landed, or stopped there): all of it is its own.
+        assert_eq!(split(&ran(&[0, 1], &[])), (vec![0, 1], vec![]));
+        assert_eq!(split(&ran(&[], &[0])), (vec![0], vec![]));
+
+        let app = app_of(&["app.start", "app.both", "app.later"]);
+        let (own, startup) = result(&test("expected"), Some(&ran(&[0, 1], &[1, 2])), Some(&app))
             .unwrap()
             .unwrap();
-        assert_eq!(api_only.inputs, None);
-        assert_eq!(
-            result(&test("expected"), None, Some(&app))
-                .unwrap()
-                .unwrap()
-                .inputs,
-            None
-        );
-        assert_eq!(
-            result(&test("expected"), Some(&ran), None)
-                .unwrap()
-                .unwrap()
-                .inputs,
-            None
-        );
-        assert!(
-            !result(&test("flaky"), Some(&ran), Some(&app))
-                .unwrap()
-                .unwrap()
-                .passed
-        );
-        assert!(
-            !result(&test("unexpected"), Some(&ran), Some(&app))
-                .unwrap()
-                .unwrap()
-                .passed
-        );
-        assert_eq!(
-            result(&test("skipped"), Some(&ran), Some(&app)).unwrap(),
-            None
-        );
-        assert!(result(&test("expected"), Some(&BTreeSet::from([7])), Some(&app)).is_err());
+        assert_eq!(own.inputs.unwrap(), ["fn:app.both", "fn:app.later"]);
+        assert_eq!(startup, ["fn:app.start"]);
+    }
+
+    #[test]
+    fn the_start_up_of_a_run_is_one_shared_input_for_every_test_that_had_one() {
+        let green = |inputs: Option<Vec<String>>| UnitResult {
+            passed: true,
+            seconds: 1.0,
+            inputs,
+            shared: Vec::new(),
+        };
+        let mut results = HashMap::from([
+            ("a".to_string(), green(Some(vec!["fn:x".into()]))),
+            ("b".to_string(), green(Some(vec!["fn:y".into()]))),
+            ("never-landed".to_string(), green(Some(vec!["fn:z".into()]))),
+            ("api".to_string(), green(None)),
+        ]);
+        let startup = HashMap::from([
+            ("a".to_string(), vec!["fn:s1".to_string()]),
+            (
+                "b".to_string(),
+                vec!["fn:s1".to_string(), "fn:s2".to_string()],
+            ),
+            ("never-landed".to_string(), Vec::new()),
+            ("api".to_string(), vec!["fn:s3".to_string()]),
+        ]);
+        let shared = share_startup(&mut results, &startup);
+        assert_eq!(shared.len(), 1);
+        let (id, functions) = shared.iter().next().unwrap();
+        assert_eq!(functions, &["fn:s1", "fn:s2", "fn:s3"]);
+        assert_eq!(results["a"].shared, std::slice::from_ref(id));
+        assert_eq!(results["b"].shared, std::slice::from_ref(id));
+        assert!(results["never-landed"].shared.is_empty());
+        assert!(results["api"].shared.is_empty());
+        assert!(share_startup(&mut results, &HashMap::new()).is_empty());
     }
 }
