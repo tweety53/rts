@@ -12,6 +12,7 @@ mod golang;
 mod graph;
 mod hash;
 mod jvm;
+mod playwright;
 mod report;
 mod scratch;
 mod stack;
@@ -66,6 +67,13 @@ enum StackCommand {
     Graph {
         #[command(flatten)]
         target: graph::Target,
+        #[command(subcommand)]
+        command: Command,
+    },
+    /// Playwright tests of a Kotlin/Wasm app; a unit is one test in one project.
+    Playwright {
+        #[command(flatten)]
+        target: playwright::Target,
         #[command(subcommand)]
         command: Command,
     },
@@ -154,6 +162,9 @@ fn main() -> ExitCode {
         }
         StackCommand::Graph { target, command } => {
             graph::GraphStack::new(target).and_then(|stack| execute(&stack, command))
+        }
+        StackCommand::Playwright { target, command } => {
+            playwright::Playwright::new(target).and_then(|stack| execute(&stack, command))
         }
         StackCommand::GoTestExec { logs, command } => golang::watch(&logs, &command),
     };
