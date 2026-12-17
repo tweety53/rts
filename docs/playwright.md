@@ -87,6 +87,7 @@ replaced by what it stands for:
 | data segment (`array.new_data`, `memory.init`, …) | a hash of the segment's bytes |
 | tag (`throw`, `catch`) | its name, or an import's `module.field` |
 | string literal id (the `i32.const` before `global.get <literal>; call _stringLiteral…`) | dropped: the id is the literal's place in the module's pool, the global names the literal |
+| absolute source path inside a global's name (the compiler writes the source file's path into the signature literals of function references) | cut to the module directory (`shared/src/…`): a build cache hands one checkout's output to another, so the path says nothing about the code |
 
 Not normalized: locals, labels, struct field numbers, alignments, offsets, tables, element
 segments and other constants. They say what the code does, not where something else landed. A
@@ -105,7 +106,8 @@ What stays file-level: `spec`, `baselines` and `frontend-unwatched` (resources, 
 declarations without code, build files).
 
 Two builds of the same commit from separate `git archive` exports gave byte-identical wasm, so
-every function keeps its key.
+every function keeps its key; the second build most likely took the first one's output from the
+Gradle build cache, which is also why checkout paths have to be cut from names.
 
 ## Checks before a run
 

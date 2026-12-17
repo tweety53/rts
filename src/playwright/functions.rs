@@ -98,7 +98,7 @@ impl Functions {
                                 imported += 1;
                             }
                             TypeRef::Global(_) => {
-                                global_names.insert(globals, name);
+                                global_names.insert(globals, without_checkout_paths(&name));
                                 globals += 1;
                             }
                             TypeRef::Tag(_) => {
@@ -156,6 +156,9 @@ impl Functions {
                 }
                 _ => {}
             }
+        }
+        for name in global_names.values_mut() {
+            *name = without_checkout_paths(name);
         }
         for (index, name) in function_names {
             if let Some(slot) = names.get_mut(index as usize) {
@@ -372,6 +375,33 @@ impl Functions {
     }
 }
 
+/// `text` with the checkout part of every absolute source path cut off, so that
+/// `/home/me/app-worktrees/x/shared/src/A.kt` reads `shared/src/A.kt`. The compiler writes the
+/// path of the source file into some string literals (the signatures of function references),
+/// and a build cache hands one checkout's output to another, so the path says nothing about
+/// the code.
+fn without_checkout_paths(text: &str) -> String {
+    const SOURCES: &str = "/src/";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(SOURCES) {
+        // The module directory just before `/src/`, and the absolute path before that.
+        let module = rest[..at].rfind('/').map_or(0, |slash| slash + 1);
+        let path = rest[..module]
+            .rfind(|c: char| c.is_whitespace() || "'\"<>()[]|,;".contains(c))
+            .map_or(0, |stop| stop + 1);
+        if module > path && rest[path..].starts_with('/') {
+            out.push_str(&rest[..path]);
+        } else {
+            out.push_str(&rest[..module]);
+        }
+        out.push_str(&rest[module..at + SOURCES.len()]);
+        rest = &rest[at + SOURCES.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A stable label per type: its name in the name section when no other type has it, else a
 /// hash of its structure (`texts`, the types as text) in which the types it refers to stand
 /// by their own labels. A structure can refer to itself through others, so the labels are
@@ -564,6 +594,22 @@ mod tests {
         };
         assert_eq!(key(3, 0), key(9, 0));
         assert_ne!(key(3, 0), key(3, 1));
+    }
+
+    #[test]
+    fn checkout_paths_are_cut_from_names() {
+        assert_eq!(
+            without_checkout_paths(
+                "'.[ File '<m:shared>/Users/me/fe-worktrees/x/shared/src/A.kt' <- a]"
+            ),
+            "'.[ File '<m:shared>shared/src/A.kt' <- a]"
+        );
+        assert_eq!(
+            without_checkout_paths("'.[ File '<m:shared>/tmp/export/shared/src/A.kt' <- a]"),
+            without_checkout_paths("'.[ File '<m:shared>/Users/me/fe/shared/src/A.kt' <- a]"),
+        );
+        assert_eq!(without_checkout_paths("app/src/main"), "app/src/main");
+        assert_eq!(without_checkout_paths("'plain text"), "'plain text");
     }
 
     #[test]
