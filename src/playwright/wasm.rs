@@ -377,14 +377,25 @@ pub mod tests {
 
     /// A module of functions of type `() -> ()` and mutable `i32` globals, all named.
     pub fn module_with(functions: &[(&str, Vec<u8>)], globals: &[&str]) -> Vec<u8> {
+        let inits: Vec<(&str, Vec<u8>)> = globals
+            .iter()
+            .map(|name| (*name, vec![0x41, 0x00, 0x0b]))
+            .collect();
+        module_with_inits(functions, &inits)
+    }
+
+    /// Like `module_with`, with each global's initializer given (ending in `end`).
+    pub fn module_with_inits(functions: &[(&str, Vec<u8>)], inits: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let globals: Vec<&str> = inits.iter().map(|(name, _)| *name).collect();
         let mut m = HEADER.to_vec();
         write_section(&mut m, 1, &[0x01, 0x60, 0x00, 0x00]);
         let mut types = vec![functions.len() as u8];
         types.extend(functions.iter().map(|_| 0x00));
         write_section(&mut m, 3, &types);
         let mut global = vec![globals.len() as u8];
-        for _ in globals {
-            global.extend([0x7f, 0x01, 0x41, 0x00, 0x0b]);
+        for (_, init) in inits {
+            global.extend([0x7f, 0x01]);
+            global.extend(init);
         }
         write_section(&mut m, 6, &global);
         let mut code = Vec::new();

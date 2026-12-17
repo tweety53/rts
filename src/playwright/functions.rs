@@ -11,7 +11,14 @@
 //! | type (struct, array, function, block and reference types) | its name in the name section when no other type has it, else a hash of its structure with the types it refers to replaced the same way (three levels deep) |
 //! | string literal id (`i32.const` before `global.get <literal>; call _stringLiteral…`) | nothing: the global names the literal |
 //! | data segment (`array.new_data`, `memory.init`, …) | a hash of the segment's bytes |
+//! | class id (`i64.const` of the id a class's `<class>_rtti` global carries) | the class's name |
+//! | interface id (`i64.const` of an id in the interfaces a `_rtti` global lists) | `interface`: no name says which |
 //! | tag (`throw`, `catch`) | its name, or an import's `module.field` |
+//!
+//! The compiler numbers classes and interfaces with ids that change for most of them when any
+//! class is added or renamed, so an id cannot stand for itself. An interface has no global of its
+//! own to name it, so a change from one interface to another in an `is` check goes unseen unless
+//! something else in the body changes with it.
 //!
 //! The function's own type is part of its key. Locals, labels, struct fields, alignments,
 //! offsets, tables, element segments and other constants stay as they are: they say what the
@@ -37,7 +44,8 @@ use std::ops::Range;
 use anyhow::Result;
 use wasmparser::{
     BinaryReader, CodeSectionReader, DataSectionReader, FunctionBody, FunctionSectionReader,
-    ImportSectionReader, Name, NameSectionReader, TypeRef, TypeSectionReader,
+    GlobalSectionReader, ImportSectionReader, Name, NameSectionReader, Operator, TypeRef,
+    TypeSectionReader,
 };
 
 use crate::hash::{Digest, of_bytes};
@@ -56,6 +64,8 @@ pub struct Functions {
     global_names: HashMap<u32, String>,
     tag_names: HashMap<u32, String>,
     data: Vec<String>,
+    /// Class and interface ids, and what stands for them in a key.
+    type_ids: HashMap<i64, String>,
     /// The stable name of every function that has one, and the function it names.
     by_key: HashMap<String, u32>,
     keys: Vec<Option<String>>,
@@ -83,6 +93,8 @@ impl Functions {
         let mut imported = 0;
         let (mut globals, mut tags) = (0u32, 0u32);
         let mut function_names: HashMap<u32, String> = HashMap::new();
+        // Per defined global: the ids its initializer lists, and the class id it carries.
+        let mut global_ids: Vec<(u32, Vec<i64>, Option<i64>)> = Vec::new();
         for section in super::wasm::sections(&wasm)? {
             let contents = &wasm[section.contents.clone()];
             let reader = || BinaryReader::new(contents, section.contents.start as u64);
@@ -120,6 +132,15 @@ impl Functions {
                     for t in FunctionSectionReader::new(reader())? {
                         types.push(t?);
                         names.push(None);
+                    }
+                }
+                6 => {
+                    for global in GlobalSectionReader::new(reader())? {
+                        let (listed, own) = ids_of(global?.init_expr.get_operators_reader())?;
+                        if !listed.is_empty() || own.is_some() {
+                            global_ids.push((globals, listed, own));
+                        }
+                        globals += 1;
                     }
                 }
                 10 => {
@@ -166,6 +187,23 @@ impl Functions {
             }
         }
         let type_names = type_labels(&type_texts, &type_names);
+        let mut type_ids = HashMap::new();
+        for (global, listed, own) in global_ids {
+            let Some(class) = global_names
+                .get(&global)
+                .and_then(|n| n.strip_suffix("_rtti"))
+            else {
+                continue;
+            };
+            for id in listed {
+                type_ids
+                    .entry(id)
+                    .or_insert_with(|| "interface".to_string());
+            }
+            if let Some(id) = own {
+                type_ids.insert(id, format!("class {class}"));
+            }
+        }
 
         let mut functions = Functions {
             wasm,
@@ -177,6 +215,7 @@ impl Functions {
             global_names,
             tag_names,
             data,
+            type_ids,
             by_key: HashMap::new(),
             keys: Vec::new(),
             followed: Vec::new(),
@@ -304,6 +343,13 @@ impl Functions {
             {
                 *id = "I32Const { string literal id }".to_string();
             }
+            let line = match op {
+                Operator::I64Const { value } => match self.type_ids.get(&value) {
+                    Some(id) => format!("I64Const {{ {id} id }}"),
+                    None => line,
+                },
+                _ => line,
+            };
             lines.push(line);
         }
         for line in lines {
@@ -373,6 +419,33 @@ impl Functions {
         out.push_str(rest);
         out
     }
+}
+
+/// The ids a `_rtti` global's initializer holds: the interfaces it lists (`i64.const`s before
+/// the rest), and the class id (the `i64.const` after `global.get; i32.const; i32.const`).
+fn ids_of(mut operators: wasmparser::OperatorsReader) -> Result<(Vec<i64>, Option<i64>)> {
+    let mut ops = Vec::new();
+    while !operators.eof() {
+        ops.push(operators.read()?);
+    }
+    let own = ops.windows(4).find_map(|w| match w {
+        [
+            Operator::GlobalGet { .. },
+            Operator::I32Const { .. },
+            Operator::I32Const { .. },
+            Operator::I64Const { value },
+        ] => Some(*value),
+        _ => None,
+    });
+    let listed = ops
+        .iter()
+        .take_while(|op| !matches!(op, Operator::GlobalGet { .. }))
+        .filter_map(|op| match op {
+            Operator::I64Const { value } => Some(*value),
+            _ => None,
+        })
+        .collect();
+    Ok((listed, own))
 }
 
 /// `text` with the checkout part of every absolute source path cut off, so that
@@ -484,7 +557,7 @@ fn stable_keys(names: &[Option<String>], hash: &dyn Fn(usize) -> String) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use super::super::wasm::tests::{body, module_with};
+    use super::super::wasm::tests::{body, module_with, module_with_inits};
     use super::*;
 
     fn read(wasm: Vec<u8>) -> Functions {
@@ -594,6 +667,48 @@ mod tests {
         };
         assert_eq!(key(3, 0), key(9, 0));
         assert_ne!(key(3, 0), key(3, 1));
+    }
+
+    #[test]
+    fn class_and_interface_ids_are_keyed_by_what_they_stand_for() {
+        // `app.Box_rtti` lists the interface `iface` and carries the class id `class`; `main`
+        // tests for the interface and pushes the class id.
+        let key = |iface: i8, class: i8, used: i8| {
+            let rtti = [
+                0x42,
+                iface as u8 & 0x7f, // i64.const <iface>
+                0x23,
+                0x00, // global.get 0
+                0x41,
+                0x01,
+                0x41,
+                0x02, // i32.const 1; i32.const 2
+                0x42,
+                class as u8 & 0x7f, // i64.const <class>
+                0x0b,
+            ];
+            let main = body(&[
+                0x42,
+                used as u8 & 0x7f,
+                0x1a,
+                0x42,
+                class as u8 & 0x7f,
+                0x1a,
+            ]);
+            let wasm = module_with_inits(
+                &[("app.main", main)],
+                &[
+                    ("app.Other", vec![0x41, 0x00, 0x0b]),
+                    ("app.Box_rtti", rtti.to_vec()),
+                ],
+            );
+            read(wasm).hash_of("app.main").unwrap()
+        };
+        // Both ids renumbered: the same key.
+        assert_eq!(key(5, 9, 5), key(6, 10, 6));
+        // An `i64.const` that is no id stays a constant.
+        assert_ne!(key(5, 9, 5), key(5, 9, 7));
+        assert_eq!(key(5, 9, 7), key(6, 10, 7));
     }
 
     #[test]

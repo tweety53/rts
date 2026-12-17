@@ -112,7 +112,17 @@ replaced by what it stands for:
 | data segment (`array.new_data`, `memory.init`, …) | a hash of the segment's bytes |
 | tag (`throw`, `catch`) | its name, or an import's `module.field` |
 | string literal id (the `i32.const` before `global.get <literal>; call _stringLiteral…`) | dropped: the id is the literal's place in the module's pool, the global names the literal |
+| class id (the `i64.const` of the id a class's `<class>_rtti` global carries, read after its `global.get; i32.const; i32.const`) | the class's name |
+| interface id (the `i64.const` of an id that a `_rtti` global lists as implemented) | `interface`: no global names an interface |
 | absolute source path inside a global's name (the compiler writes the source file's path into the signature literals of function references) | cut to the module directory (`shared/src/…`): a build cache hands one checkout's output to another, so the path says nothing about the code |
+
+**Class and interface ids.** The Kotlin compiler numbers classes and interfaces with 64-bit ids
+that change for many of them when any class is added or renamed: renaming one property of an
+enum in `BodyCalculatorModels.kt` renumbered 1,270 of 11,760 classes, and every `is` check
+against a renumbered interface then read as changed code. The ids are read from the `_rtti`
+globals, so a body names the class instead; an interface has no global of its own, so its id reads `interface`, and a change from
+one interface to another in an `is` check goes unseen unless something else in the body changes
+with it.
 
 Not normalized: locals, labels, struct field numbers, alignments, offsets, tables, element
 segments and other constants. They say what the code does, not where something else landed. A
@@ -181,5 +191,10 @@ from the build cache would have none of its functions watched.
   beyond the build files that pin them.
 - Contexts a test opens itself (`browser.newContext()`) are not watched; their pages' functions
   are not counted.
+- What a test runs is not fixed: background work (prefetch, sync, profile reads) lands before
+  or after the test ends, or before or after the app lands, at random. Two recordings of the
+  same 67 tests at the same build differed in 2.4% of each test's own functions (29 of about
+  1,220 on average); a function a test ran only in the recording that was not kept is not part
+  of its key.
 - A retried test's attempts count together: their hits are joined, and a test that passed only
   on a retry (`flaky`) counts as failing.
