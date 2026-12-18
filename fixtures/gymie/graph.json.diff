@@ -1,5 +1,23 @@
---- /Users/tweety53/Projects/gymie-playwright-worktrees/rts50-base/rts/graph.json	2026-12-18 17:59:56
-+++ fixtures/gymie/graph.json	2026-12-18 18:20:32
+--- rts/graph.json (gymie-playwright 4a20f19)
++++ fixtures/gymie/graph.json
+@@ -22,7 +22,7 @@
+     "fidelity/admin.spec.ts": ["adm:templates", "adm:training-setup", "ep:cycles"],
+     "fidelity/auth.spec.ts": ["ep:setup", "scr:auth"],
+     "fidelity/body.spec.ts": ["scr:body-calories"],
+-    "fidelity/cardio.spec.ts": ["scr:cardio-plan", "scr:cardio-builder", "ep:generator"],
++    "fidelity/cardio.spec.ts": ["scr:cardio-plan", "scr:cardio-builder", "scr:cardio-log", "ep:generator"],
+     "fidelity/copy-workout.spec.ts": ["ep:exercises", "scr:empty-day", "scr:home"],
+     "fidelity/cycles.spec.ts": ["scr:cycles", "scr:generator"],
+     "fidelity/group-session.spec.ts": ["scr:group-floor", "scr:group-builder"],
+@@ -44,7 +44,7 @@
+     "tests/body-weigh-in-history-mockup.spec.ts": ["scr:body-calories", "scr:body-weight", "scr:drawer"],
+     "tests/body.spec.ts": ["scr:body-weight", "scr:body-calories"],
+     "tests/calendar.spec.ts": ["scr:home", "scr:active", "scr:pick-a-day", "scr:group-floor", "c:confirm", "ep:workouts", "ep:week", "ep:group-sessions", "ep:friends", "ep:access"],
+-    "tests/cardio.spec.ts": ["scr:cardio-plan", "scr:home-rows"],
++    "tests/cardio.spec.ts": ["scr:cardio-plan", "scr:cardio-log", "scr:home-rows"],
+     "tests/connectivity.spec.ts": ["scr:offline"],
+     "tests/cycles.spec.ts": ["scr:active", "scr:cycles", "scr:home"],
+     "tests/find-people-and-grants.spec.ts": ["scr:find-people", "ep:friends", "ep:access"],
 @@ -547,6 +547,11 @@
      "probe:fe-shell": {
        "probe": true,

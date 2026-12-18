@@ -149,8 +149,10 @@ The stack keeps a remembered green result per spec under a key made of content, 
 node owned given an owner; `graph.json.diff` beside it shows the lines. Tooling, editor, hook,
 Docker, agent, script and test-fixture files become `inert`; the Gradle wrapper and properties,
 the wasm lock files and the Compose stability config, which change what is built, join the
-build nodes (`all:be-runtime`, `probe:fe-shell`). Use it with `--graph` until the suite's graph
-carries the same lines.
+build nodes (`all:be-runtime`, `probe:fe-shell`). It also links `tests/cardio.spec.ts` and
+`fidelity/cardio.spec.ts`, which drive the cardio log sheet (`cardio_log_*` tags), to
+`scr:cardio-log`, which no spec reached: its tags are built at run time, so the derived tag
+links miss it. Use it with `--graph` until the suite's graph carries the same lines.
 
 ## Limits
 
