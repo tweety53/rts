@@ -10,6 +10,7 @@ output are the same for every language stack.
 |-------|------|------------------|-----------|---------|
 | `jvm` | top-level test class | compiled bytecode, plus the methods a full-application test is seen to run | a Gradle test task | [docs/jvm.md](docs/jvm.md) |
 | `go` | package with tests | `go list`, plus what each run is seen to touch | `go test` | [docs/go.md](docs/go.md) |
+| `graph` | Playwright spec file | a hand-written dependency graph across checkouts (`rts/graph.json`) | `npx playwright test` against a stack already up | [docs/graph.md](docs/graph.md) |
 
 ## Install
 
@@ -23,6 +24,7 @@ cargo install --path .
 # build, select, run only the stale units, remember the green ones
 rts jvm run --root . --module app --task :app:test --state ~/.cache/rts/myrepo.json
 rts go run --root . --go-arg=-short --state ~/.cache/rts/myrepo.json
+rts graph run --root . --repo fe=gymie-frontend --repo be=gymie --state ~/.cache/rts/suite.json
 ```
 
 `run` exits with the build or test tool's exit code, or 0 without starting any test when nothing
@@ -42,5 +44,5 @@ and `--scope TEXT` (keeps test tasks apart; each stack has a default).
 ## More
 
 - [docs/concepts.md](docs/concepts.md): keys, the state file, the output format, derived, observed and shared inputs.
-- [docs/jvm.md](docs/jvm.md) and [docs/go.md](docs/go.md): each stack's options, rules and limits.
+- [docs/jvm.md](docs/jvm.md), [docs/go.md](docs/go.md) and [docs/graph.md](docs/graph.md): each stack's options, rules and limits.
 - [docs/adding-a-stack.md](docs/adding-a-stack.md): what a new stack implements.

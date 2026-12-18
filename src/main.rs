@@ -9,6 +9,7 @@
 
 mod engine;
 mod golang;
+mod graph;
 mod hash;
 mod jvm;
 mod report;
@@ -58,6 +59,13 @@ enum StackCommand {
     Go {
         #[command(flatten)]
         target: golang::Target,
+        #[command(subcommand)]
+        command: Command,
+    },
+    /// A Playwright suite with a hand-written dependency graph; a unit is a spec file.
+    Graph {
+        #[command(flatten)]
+        target: graph::Target,
         #[command(subcommand)]
         command: Command,
     },
@@ -143,6 +151,9 @@ fn main() -> ExitCode {
         }
         StackCommand::Go { target, command } => {
             golang::Go::new(target).and_then(|stack| execute(&stack, command))
+        }
+        StackCommand::Graph { target, command } => {
+            graph::GraphStack::new(target).and_then(|stack| execute(&stack, command))
         }
         StackCommand::GoTestExec { logs, command } => golang::watch(&logs, &command),
     };
