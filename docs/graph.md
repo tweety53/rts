@@ -65,13 +65,14 @@ followed over `deps`: the result is the spec's closure (`analyze --units` shows 
 | `config` | `playwright.config.ts` and what it imports |
 | a node id (`scr:cardio-plan`, `ep:cycles`) | everything the node owns, for every node whose change reaches the spec (below) |
 | `route:<path>` (`route:/api/week`) | the backend code serving the route, for the specs naming the path and those reaching a screen whose API method calls it |
-| `smoke` | gateway code and settings, Spring's own keys, keys nothing reads: for the specs with `@smoke` tests |
+| `smoke` | gateway code and settings, Spring's own keys, keys nothing reads: for the smoke specs (those with `@smoke` tests, and the `api/` suite) |
 | `migrations` | migrations naming no table, or one no node owns: every spec |
 | `unowned` | every file no node owns: every spec |
 
 A node's change reaches a spec when the node, or a node its `deps_rev` or `touches` lists, is in
 the spec's closure; when one of those has `named` listing the spec; when it is an `all` node
-(every spec); or when it is a `probe` node and the spec has `@smoke` tests. `inert` nodes, test
+(every spec); or when it is a `probe` node and the spec is a smoke spec: one with `@smoke` tests,
+or one of the `api/` suite, as in the script's smoke tail. `inert` nodes, test
 code and Markdown reach nothing.
 
 Some files are split before ownership:
@@ -124,8 +125,9 @@ The stack keeps a remembered green result per spec under a key made of content, 
 - Nothing is diffed and no base is needed: a spec runs when its key has no green result, in any
   worktree. Going back to an earlier state selects nothing.
 - The unit is a spec file; the script can also select single tests.
-- There is no smoke tail. A shell or gateway change re-runs the specs with `@smoke` tests; a
-  change to nothing selects nothing.
+- The smoke tail is not appended to every run: a shell or gateway change re-runs the smoke specs
+  (`@smoke` tests and the `api/` suite, without the script's first test per screen); a change to
+  nothing selects nothing.
 - A file no node owns re-runs every spec (the script selects its `named:unowned` list). A
   `playwright.config.ts`, package or migration-with-unknown-table change re-runs every spec, as
   in the script.

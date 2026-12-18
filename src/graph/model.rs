@@ -888,7 +888,8 @@ impl Model {
         for spec in &units {
             let spec_facts = project.spec_facts(spec);
             let closure = project.closure(spec, &spec_facts);
-            let smoke = project.spec_text(spec).contains("@smoke");
+            // The smoke tail of `rts-select.mjs`: the specs with `@smoke` tests, and the API suite.
+            let smoke = spec.starts_with("api/") || project.spec_text(spec).contains("@smoke");
             let own = assets.remove(spec.as_str()).unwrap_or_default();
             let mut helpers = imports(project, spec);
             helpers.remove(spec);
@@ -1005,7 +1006,8 @@ pub mod testkit {
       "specs": {
         "tests/plan.spec.ts": ["scr:plan"],
         "tests/body.spec.ts": ["scr:body"],
-        "tests/shell.spec.ts": ["harness"]
+        "tests/shell.spec.ts": ["harness"],
+        "api/units.spec.ts": ["harness"]
       },
       "nodes": {
         "scr:plan": {"files": ["$S/plan/**"], "deps": ["ep:plan"]},
@@ -1048,6 +1050,7 @@ pub mod testkit {
                     "import { signIn } from '../fixtures';\ntest('body @smoke', async () => { await signIn(p); await tap('body_row_1'); pinServerDay(p); });\n",
                 ),
                 ("pw/tests/shell.spec.ts", "test('shell', async () => {});\n"),
+                ("pw/api/units.spec.ts", "test('units', async () => {});\n"),
                 ("pw/tests/plan.spec.ts-snapshots/a.png", "png"),
                 (
                     "fe/shared/src/ui/plan/PlanScreen.kt",
@@ -1147,6 +1150,7 @@ mod tests {
     const PLAN: &str = "tests/plan.spec.ts";
     const BODY: &str = "tests/body.spec.ts";
     const SHELL: &str = "tests/shell.spec.ts";
+    const API: &str = "api/units.spec.ts";
 
     /// The specs whose key changes with an edit, and the components that say why.
     fn stale_after(
@@ -1186,7 +1190,7 @@ mod tests {
     #[test]
     fn the_units_are_the_specs_the_graph_lists() {
         let model = Fixture::new().model();
-        assert_eq!(model.units(), [BODY, PLAN, SHELL]);
+        assert_eq!(model.units(), [API, BODY, PLAN, SHELL]);
         assert_eq!(model.kind(PLAN), "tests");
     }
 
@@ -1243,6 +1247,7 @@ mod tests {
         assert_eq!(
             got,
             stale(&[
+                (API, &["unowned"]),
                 (BODY, &["unowned"]),
                 (PLAN, &["unowned"]),
                 (SHELL, &["unowned"])
@@ -1275,6 +1280,7 @@ mod tests {
         assert_eq!(
             got,
             stale(&[
+                (API, &["migrations"]),
                 (BODY, &["migrations"]),
                 (PLAN, &["migrations"]),
                 (SHELL, &["migrations"])
@@ -1293,19 +1299,22 @@ mod tests {
             "            - id: dead\n              uri: http://localhost:9\n              predicates:\n                - Path=/api/body/**\n            - id: backend\n",
         );
         let got = stale_after(&f, |f| f.write(yml, &moved));
-        assert_eq!(got, stale(&[(BODY, &["ep:body", "smoke"])]));
+        assert_eq!(
+            got,
+            stale(&[(API, &["smoke"]), (BODY, &["ep:body", "smoke"])])
+        );
         // A filter on the route is smoke-tested; gateway code too.
         let got = stale_after(&f, |f| {
             f.write(yml, &moved.replace("RequestSize=1MB", "RequestSize=2MB"))
         });
-        assert_eq!(got, stale(&[(BODY, &["smoke"])]));
+        assert_eq!(got, stale(&[(API, &["smoke"]), (BODY, &["smoke"])]));
         let got = stale_after(&f, |f| {
             f.write(
                 "be/src/gateway/src/main/kotlin/Filter.kt",
                 "class Filter2\n",
             )
         });
-        assert_eq!(got, stale(&[(BODY, &["smoke"])]));
+        assert_eq!(got, stale(&[(API, &["smoke"]), (BODY, &["smoke"])]));
         // An allowed header goes to the nodes that send it.
         let got = stale_after(&f, |f| {
             let t = fs::read_to_string(f.dir.path().join(yml)).unwrap();
@@ -1314,7 +1323,7 @@ mod tests {
                 &t.replace("- X-Day", "- X-Day2\n              - X-Day"),
             );
         });
-        assert_eq!(got, stale(&[(BODY, &["smoke"])]));
+        assert_eq!(got, stale(&[(API, &["smoke"]), (BODY, &["smoke"])]));
     }
 
     #[test]
@@ -1333,7 +1342,10 @@ mod tests {
         assert_eq!(edit("8MB", "1KB"), stale(&[(BODY, &["ep:body"])]));
         // `springKeys` names a node; Spring's own keys are smoke-tested.
         assert_eq!(edit("x: 1", "x: 2"), stale(&[(BODY, &["named:breadth"])]));
-        assert_eq!(edit("port: 1", "port: 2"), stale(&[(BODY, &["smoke"])]));
+        assert_eq!(
+            edit("port: 1", "port: 2"),
+            stale(&[(API, &["smoke"]), (BODY, &["smoke"])])
+        );
         // The production settings are inert.
         let got = stale_after(&f, |f| {
             f.write(
@@ -1361,7 +1373,10 @@ mod tests {
                 "fun Shell() { y() }\n\nfun BodyHost() { BodyScreen(1) }\n",
             )
         });
-        assert_eq!(got, stale(&[(BODY, &["probe:shell"])]));
+        assert_eq!(
+            got,
+            stale(&[(API, &["probe:shell"]), (BODY, &["probe:shell"])])
+        );
     }
 
     #[test]
@@ -1379,6 +1394,7 @@ mod tests {
         assert_eq!(
             got,
             stale(&[
+                (API, &["config"]),
                 (BODY, &["config"]),
                 (PLAN, &["config"]),
                 (SHELL, &["config"])
