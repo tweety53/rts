@@ -1,0 +1,49 @@
+--- /Users/tweety53/Projects/gymie-playwright-worktrees/rts50-base/rts/graph.json	2026-12-18 17:59:56
++++ fixtures/gymie/graph.json	2026-12-18 18:20:32
+@@ -547,6 +547,11 @@
+     "probe:fe-shell": {
+       "probe": true,
+       "files": [
++        "fe:gradle.properties",
++        "fe:gradlew",
++        "fe:gradlew.bat",
++        "fe:kotlin-js-store/**",
++        "fe:shared/compose-stability.conf",
+         "$S/ui/AppScreens.kt",
+         "$S/ui/ShellDestinationContent.kt",
+         "$S/ui/SessionBoot.kt",
+@@ -591,6 +596,24 @@
+     "inert": {
+       "inert": true,
+       "files": [
++        "fe:.editorconfig",
++        "fe:.flow/**",
++        "fe:.githooks/**",
++        "fe:.gitignore",
++        "fe:shared/karma.config.d/**",
++        "be:.agents/**",
++        "be:.editorconfig",
++        "be:.dockerignore",
++        "be:.env.example",
++        "be:.flow/**",
++        "be:.githooks/**",
++        "be:.gitignore",
++        "be:Dockerfile.*",
++        "be:scripts/**",
++        "be:skills-lock.json",
++        "be:src/app/src/testFixtures/**",
++        "adm:.env.example",
++        "adm:.gitignore",
+         "be:.github/**",
+         "fe:.github/**",
+         "fe:shared/src/androidMain/**",
+@@ -864,6 +887,9 @@
+     "all:be-runtime": {
+       "all": true,
+       "files": [
++        "be:gradle.properties",
++        "be:gradlew",
++        "be:gradlew.bat",
+         "be:src/gateway/**",
+         "be:src/app/src/main/resources/application.yml",
+         "be:src/app/src/main/resources/application-dev.yml",

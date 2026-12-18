@@ -1,0 +1,1168 @@
+{
+  "vars": {"S":"fe:shared/src/commonMain/kotlin/com/gymie/shared", "B":"be:src/**/kotlin/com/gymie"},
+  "plumbing": ["registerVerifiedUserViaApi", "signIn", "signInAtAnyViewport", "waitForTag", "waitForTags", "clickTag", "expectRoom", "ok", "userIdOf", "waitForTagGone", "pinClock", "waitForStableCanvas", "waitFor", "useFrame", "settledTag", "listTags", "tagBox", "today", "isoDay", "settle", "onPausedClock", "holdTag", "parkPointer", "pauseClock", "pinServerDay", "readStoredAccessToken", "issueInvite", "freshIdentity", "adminToken", "meWithToken", "tick", "blur", "maskVolatile", "assertScreenChanged", "routeApiOrigin", "tagBounds", "readColumn", "elapsedMinutesMask", "frameHeight"],
+  "springKeys": [["^spring\\.servlet\\.multipart", "multipart"],["^spring\\.jackson", "named:api-breadth"]],
+  "headerNodes": {"x-gymie-today":["be:clock"]},
+  "specs": {
+    "android/keyboard.spec.ts": ["ep:exercises", "scr:active", "scr:home"],
+    "api/admin.spec.ts": ["ep:templates"],
+    "api/auth.spec.ts": ["harness"],
+    "api/body.spec.ts": ["ep:body-calories"],
+    "api/cardio.spec.ts": ["ep:cardio"],
+    "api/cycles.spec.ts": ["ep:cycles"],
+    "api/friends-access.spec.ts": ["ep:friends"],
+    "api/group-sessions.spec.ts": ["ep:exercises", "ep:group-sessions"],
+    "api/next-time.spec.ts": ["ep:exercises", "ep:workouts"],
+    "api/profile.spec.ts": ["ep:profile-me", "ep:notifications"],
+    "api/templates.spec.ts": ["ep:templates"],
+    "api/week.spec.ts": ["ep:week"],
+    "api/workout-previous.spec.ts": ["ep:exercises", "ep:workouts"],
+    "api/workout-wire.spec.ts": ["ep:exercises", "ep:workouts"],
+    "api/workouts.spec.ts": ["ep:templates", "ep:generator"],
+    "fidelity/admin.spec.ts": ["adm:templates", "adm:training-setup", "ep:cycles"],
+    "fidelity/auth.spec.ts": ["ep:setup", "scr:auth"],
+    "fidelity/body.spec.ts": ["scr:body-calories"],
+    "fidelity/cardio.spec.ts": ["scr:cardio-plan", "scr:cardio-builder", "ep:generator"],
+    "fidelity/copy-workout.spec.ts": ["ep:exercises", "scr:empty-day", "scr:home"],
+    "fidelity/cycles.spec.ts": ["scr:cycles", "scr:generator"],
+    "fidelity/group-session.spec.ts": ["scr:group-floor", "scr:group-builder"],
+    "fidelity/guides.spec.ts": ["ep:training-setup", "scr:guides", "scr:home", "scr:own-profile"],
+    "fidelity/home.spec.ts": ["scr:home"],
+    "fidelity/notifications.spec.ts": ["scr:home", "scr:training-setup"],
+    "fidelity/people.spec.ts": ["scr:people", "scr:friend-page"],
+    "fidelity/profile.spec.ts": ["ep:group-sessions", "ep:next-stage", "ep:setup", "scr:home", "scr:own-profile"],
+    "fidelity/progression.spec.ts": ["ep:exercises", "ep:training-setup", "scr:active", "scr:home"],
+    "fidelity/runner.spec.ts": ["scr:active"],
+    "fidelity/settings.spec.ts": ["scr:home", "scr:training-setup"],
+    "fidelity/setup.spec.ts": ["ep:workouts", "scr:setup"],
+    "fidelity/templates.spec.ts": ["scr:templates"],
+    "fidelity/train-together.spec.ts": ["scr:train-together"],
+    "fidelity/workout-editor.spec.ts": ["scr:editor", "scr:home"],
+    "fidelity/workout-generator.spec.ts": ["ep:setup", "scr:generator", "scr:home"],
+    "tests/admin-token.spec.ts": ["harness"],
+    "tests/auth.spec.ts": ["scr:auth"],
+    "tests/body-weigh-in-history-mockup.spec.ts": ["scr:body-calories", "scr:body-weight", "scr:drawer"],
+    "tests/body.spec.ts": ["scr:body-weight", "scr:body-calories"],
+    "tests/calendar.spec.ts": ["scr:home", "scr:active", "scr:pick-a-day", "scr:group-floor", "c:confirm", "ep:workouts", "ep:week", "ep:group-sessions", "ep:friends", "ep:access"],
+    "tests/cardio.spec.ts": ["scr:cardio-plan", "scr:home-rows"],
+    "tests/connectivity.spec.ts": ["scr:offline"],
+    "tests/cycles.spec.ts": ["scr:active", "scr:cycles", "scr:home"],
+    "tests/find-people-and-grants.spec.ts": ["scr:find-people", "ep:friends", "ep:access"],
+    "tests/friends.spec.ts": ["scr:people", "scr:find-people", "scr:person", "scr:switch", "c:confirm", "ep:friends", "ep:switch"],
+    "tests/group-session-journey.spec.ts": ["scr:home", "scr:group-builder", "scr:group-floor", "scr:group-summary", "c:confirm", "ep:group-sessions", "ep:week", "ep:workouts", "ep:friends", "ep:access"],
+    "tests/group-sessions.spec.ts": ["ep:group-sessions"],
+    "tests/guides.spec.ts": ["ep:training-setup", "ep:workouts", "scr:guides"],
+    "tests/offline-data.spec.ts": ["scr:home", "scr:offline"],
+    "tests/offline-floor-actions.spec.ts": ["ep:exercises", "scr:group-floor", "scr:home-rows", "scr:offline"],
+    "tests/offline-floor-conflict.spec.ts": ["ep:exercises", "scr:group-floor", "scr:home-rows", "scr:offline"],
+    "tests/offline-floor.spec.ts": ["ep:exercises", "scr:group-floor", "scr:home", "scr:home-rows", "scr:offline"],
+    "tests/offline-plan.spec.ts": ["scr:offline"],
+    "tests/offline-roll.spec.ts": ["ep:setup", "scr:generator", "scr:home", "scr:offline"],
+    "tests/offline-runner.spec.ts": ["ep:exercises", "scr:active", "scr:home"],
+    "tests/offline-shell.spec.ts": ["scr:offline"],
+    "tests/pad.spec.ts": ["ep:exercises", "scr:active"],
+    "tests/profile.spec.ts": ["ep:profile-me"],
+    "tests/public-profile.spec.ts": ["scr:public-profile", "scr:person", "ep:public-profile", "ep:profile-me", "ep:friends", "ep:access"],
+    "tests/rest-push.spec.ts": ["ep:exercises", "ep:training-setup", "scr:home"],
+    "tests/route-a-to-f-journey.spec.ts": ["scr:drawer", "scr:editor", "scr:empty-day", "scr:find-people", "scr:home", "scr:offline", "scr:people", "scr:switch"],
+    "tests/session-player.spec.ts": ["scr:home", "scr:active", "c:confirm", "c:notification", "ep:workouts"],
+    "tests/settings.spec.ts": ["scr:settings"],
+    "tests/setup.spec.ts": ["scr:home", "scr:setup"],
+    "tests/templates.spec.ts": ["scr:templates"],
+    "tests/theme.spec.ts": ["scr:settings", "vis:theme"],
+    "tests/workout-editor.spec.ts": ["scr:home", "c:plus-menu", "scr:editor", "ep:workouts"],
+    "tests/workout-generator.spec.ts": ["ep:setup", "ep:workouts", "scr:generator"]
+  },
+  "nodes": {
+    "scr:home": {
+      "files": [
+        "$S/ui/HomeScreen.kt",
+        "$S/ui/HomeSeed.kt",
+        "$S/ui/HomeBootSkeleton.kt",
+        "$S/ui/workout/WeekStrip.kt",
+        "$S/ui/workout/WorkoutListState.kt",
+        "$S/ui/workout/WorkoutPanel.kt",
+        "$S/ui/workout/WorkoutRow.kt",
+        "$S/ui/workout/WorkoutDates.kt",
+        "$S/ui/RepeatCandidatesHolder.kt",
+        "$S/ui/HomeBar.kt",
+        "$S/ui/AppScreens.kt#localToday",
+        "$S/ui/HomeCalendarNav.kt",
+        "$S/ui/HomeEmptyDateHeading.kt",
+        "$S/ui/HomeFriendRows.kt",
+        "$S/ui/HomeSample.kt",
+        "$S/ui/RowHolds.kt"
+      ],
+      "deps": ["ep:week", "ep:workouts", "c:row-grammar"]
+    },
+    "scr:home-rows": {
+      "files": [
+        "$S/ui/DayGroupViews.kt",
+        "$S/ui/DayCards.kt",
+        "$S/ui/HomeCardioRow.kt",
+        "$S/ui/cardio/CardioDayRow.kt",
+        "$S/ui/cardio/CardioRowKicker.kt",
+        "$S/ui/cardio/CardioMenu.kt",
+        "$S/ui/workout/ListFoldState.kt",
+        "$S/ui/workout/WorkoutCardOutline.kt",
+        "$S/ui/workout/BorrowedWeek.kt",
+        "$S/ui/groupsession/GroupSessionCard.kt",
+        "$S/ui/groupsession/SessionStemRow.kt"
+      ],
+      "deps": ["c:row-grammar", "ep:week"]
+    },
+    "scr:calendar-grid": {
+      "files": ["$S/ui/workout/HomeCalendarGrid.kt"]
+    },
+    "scr:empty-day": {
+      "files": [
+        "$S/ui/EmptyDayActions.kt",
+        "$S/ui/workout/RepeatWorkoutOffer.kt",
+        "$S/ui/groupsession/CopyLastSessionOffer.kt",
+        "$S/ui/HomeScreen.kt#HomeEmptyDayContent",
+        "$S/ui/HomeScreen.kt#HomeLastSessionOffer",
+        "$S/ui/HomeScreen.kt#HomeEmptyState"
+      ],
+      "deps": ["scr:pick-a-day"]
+    },
+    "c:plus-menu": {
+      "files": [
+        "$S/ui/HomeBar.kt#HomePlusMenu",
+        "$S/ui/HomeBar.kt#HomeBarPlus",
+        "$S/ui/cardio/AddWorkoutSheet.kt",
+        "$S/ui/ShellDestinationContent.kt#AddWorkoutSheetHost",
+        "$S/ui/ShellDestinationContent.kt#CopyWorkoutSheetHost"
+      ],
+      "deps": ["c:menu", "c:sheet"]
+    },
+    "scr:pick-a-day": {
+      "files": ["$S/ui/workout/PickADay*.kt"]
+    },
+    "scr:editor": {
+      "files": [
+        "$S/ui/workout/WorkoutEditor*.kt",
+        "$S/ui/workout/Editor*.kt",
+        "$S/ui/workout/Draft*.kt",
+        "$S/ui/workout/WorkoutDraft.kt",
+        "$S/ui/workout/ExerciseSearch.kt",
+        "$S/ui/workout/WorkoutCatalogLoader.kt",
+        "$S/ui/workout/SetFieldsEditor.kt",
+        "$S/ui/workout/ReorderArrows.kt",
+        "$S/ui/workout/BlockHeader.kt",
+        "$S/ui/workout/BlockDurations.kt",
+        "$S/ui/exercise/**",
+        "$S/ui/workout/WorkoutPrescription.kt"
+      ],
+      "deps": ["c:date-sheet", "c:selection", "c:sheet", "ep:workouts", "ep:exercises", "ep:prefs"]
+    },
+    "scr:active": {
+      "files": [
+        "$S/ui/workout/Active*.kt",
+        "$S/ui/workout/Block*.kt",
+        "$S/ui/workout/SetInput*.kt",
+        "$S/ui/workout/SetPrefill.kt",
+        "$S/ui/workout/SetValueFields.kt",
+        "$S/ui/workout/Quick*.kt",
+        "$S/ui/workout/EvaluationChips.kt",
+        "$S/ui/workout/Finish*.kt",
+        "$S/ui/workout/FocusDim.kt",
+        "$S/ui/workout/FoldedBlockRow.kt",
+        "$S/ui/workout/HoldToStart.kt",
+        "$S/ui/workout/MinuteTick.kt",
+        "$S/ui/workout/WorkoutElapsed.kt",
+        "$S/ui/workout/FieldSaveStatus.kt",
+        "$S/ui/workout/FloorContext.kt",
+        "$S/ui/workout/WorkoutConfirmations.kt",
+        "$S/ui/workout/WorkoutLabels.kt",
+        "$S/ui/workout/WorkoutLookup.kt",
+        "$S/ui/workout/WorkoutPresentation.kt",
+        "$S/ui/workout/LinkifiedText.kt",
+        "$S/ui/WorkoutModeState.kt",
+        "$S/ui/SessionEndedQueue.kt",
+        "$S/ui/AppScreens.kt#WorkoutModeSetting",
+        "$S/ui/components/KeepScreenOnSetting.kt"
+      ],
+      "deps": ["ep:workouts", "ep:prefs", "c:sheet"]
+    },
+    "scr:cardio-plan": {
+      "files": [
+        "$S/ui/cardio/CardioPlan*.kt",
+        "$S/ui/cardio/CardioRepeatNoteSheet.kt",
+        "$S/ui/cardio/CardioGlyphs.kt",
+        "$S/cardio/**"
+      ],
+      "deps": ["ep:cardio", "c:menu"]
+    },
+    "scr:cardio-log": {
+      "files": [
+        "$S/ui/cardio/CardioLog*.kt",
+        "$S/cardio/CardioLog*.kt"
+      ],
+      "deps": ["c:sheet", "c:form-sheet"]
+    },
+    "scr:cardio-builder": {
+      "files": [
+        "$S/ui/cardio/CardioBuilder*.kt",
+        "$S/ui/cardio/CardioStep*.kt",
+        "$S/ui/cardio/CardioShorthandField.kt",
+        "$S/ui/cardio/CardioFieldCard.kt",
+        "$S/ui/cardio/CardioGuide*.kt",
+        "$S/cardio/shorthand/**"
+      ],
+      "deps": ["ep:cardio", "c:sheet"]
+    },
+    "scr:body-weight": {
+      "files": [
+        "$S/ui/body/BodyScreen.kt",
+        "$S/ui/body/BodyState.kt",
+        "$S/ui/body/BodyBar.kt",
+        "$S/ui/body/Weigh*.kt",
+        "$S/ui/body/WeightPaging.kt",
+        "$S/ui/body/GoalWeightSheet.kt",
+        "$S/ui/body/SeriesGraph.kt",
+        "$S/ui/body/CubicSegment.kt",
+        "$S/ui/body/BodySeriesFrame.kt",
+        "$S/ui/body/BodyFormatting.kt",
+        "$S/ui/body/PagedHistoryList.kt",
+        "$S/ui/body/BodyRowMenu.kt",
+        "$S/ui/BodyUnitState.kt",
+        "$S/domain/BodyModels.kt",
+        "$S/domain/BodyUnits.kt",
+        "$S/ui/ShellDestinationContent.kt#WeighInHistoryDestination",
+        "$S/ui/ShellDestinationContent.kt#BodyWindowUnderHistory",
+        "$S/ui/ShellDestinationContent.kt#WhenBodyRightsKnown"
+      ],
+      "deps": ["ep:body-weight", "c:sheet", "c:menu"]
+    },
+    "scr:body-calories": {
+      "files": [
+        "$S/ui/body/BodyScreen.kt",
+        "$S/ui/body/BodyState.kt",
+        "$S/ui/body/BodyBar.kt",
+        "$S/ui/body/BodyCaloriesTab.kt",
+        "$S/ui/body/Calorie*.kt",
+        "$S/ui/body/Calories*.kt",
+        "$S/ui/body/TargetSheet.kt",
+        "$S/ui/body/NotCountedSheet.kt",
+        "$S/ui/body/SeriesGraph.kt",
+        "$S/ui/body/CubicSegment.kt",
+        "$S/ui/body/BodySeriesFrame.kt",
+        "$S/ui/body/BodyRowMenu.kt",
+        "$S/domain/BodyCaloriesModels.kt"
+      ],
+      "deps": ["ep:body-calories", "c:sheet", "c:menu"]
+    },
+    "scr:calorie-history": {
+      "files": [
+        "$S/ui/body/CalorieHistory*.kt",
+        "$S/ui/body/PagedHistoryList.kt",
+        "$S/ui/ShellDestinationContent.kt#CalorieHistoryDestination"
+      ],
+      "deps": ["ep:body-calories"]
+    },
+    "scr:calculator": {
+      "files": [
+        "$S/ui/body/Calculator*.kt",
+        "$S/domain/BodyCalculatorModels.kt"
+      ],
+      "deps": ["ep:body-calc"]
+    },
+    "scr:settings": {
+      "files": [
+        "$S/ui/SettingsState.kt",
+        "$S/ui/components/FrameRateOverlay.kt",
+        "$S/ui/AppScreens.kt#SettingsScreen",
+        "$S/ui/AppScreens.kt#DisplayUnitSetting",
+        "$S/ui/AppScreens.kt#BodyUnitsSetting",
+        "$S/ui/ShellDestinationContent.kt#SettingsDestination",
+        "$S/ui/SettingsScreen.kt"
+      ],
+      "deps": ["ep:prefs", "ep:profile-me"]
+    },
+    "scr:own-profile": {
+      "files": [
+        "$S/ui/OwnProfile.kt",
+        "$S/ui/profile/Profile*.kt",
+        "$S/ui/profile/ActivityHeatmap.kt",
+        "$S/ui/Pronouns.kt"
+      ],
+      "deps": ["ep:profile-me"]
+    },
+    "scr:edit-profile": {
+      "files": [
+        "$S/ui/profile/EditProfile*.kt",
+        "$S/ui/profile/DateOfBirthSheet.kt",
+        "$S/ui/profile/PhotoSheet.kt",
+        "$S/ui/RegisterGenderField.kt",
+        "$S/domain/ProfileModels.kt",
+        "$S/ui/ShellDestinationContent.kt#EditProfileDestination"
+      ],
+      "deps": ["ep:profile-me", "c:sheet"]
+    },
+    "scr:people": {
+      "files": [
+        "$S/ui/friends/FriendsScreen.kt",
+        "$S/ui/friends/FriendsState.kt",
+        "$S/domain/FriendModels.kt"
+      ],
+      "deps": ["ep:friends"]
+    },
+    "scr:find-people": {
+      "files": ["$S/ui/friends/FindPeople*.kt"],
+      "deps": ["ep:friends"]
+    },
+    "scr:person": {
+      "files": [
+        "$S/ui/friends/PersonProfile*.kt",
+        "$S/ui/friends/Rights*.kt",
+        "$S/domain/AccessModels.kt"
+      ],
+      "deps": ["ep:friends", "ep:access", "c:confirm"]
+    },
+    "scr:public-profile": {
+      "files": [
+        "$S/ui/publicprofile/**",
+        "$S/platform/HeldFriendRequestIntent.kt",
+        "$S/platform/ProfileAddress.kt",
+        "$S/ui/AppScreens.kt#SignedOutPublicProfile"
+      ],
+      "deps": ["ep:public-profile"]
+    },
+    "scr:switch": {
+      "files": [
+        "$S/ui/switchprofile/**",
+        "$S/ui/weekowners/**",
+        "$S/ui/workout/BorrowedWeek.kt"
+      ],
+      "deps": ["ep:switch", "ep:week-owners"]
+    },
+    "scr:group-builder": {
+      "files": [
+        "$S/ui/groupsession/GroupSessionBuilder*.kt",
+        "$S/ui/groupsession/AddParticipant*.kt",
+        "$S/ui/groupsession/GroupSessionEntry.kt",
+        "$S/ui/ShellGroupSessionOverlay.kt"
+      ],
+      "deps": ["ep:group-sessions"]
+    },
+    "scr:group-floor": {
+      "files": [
+        "$S/ui/groupsession/**",
+        "$S/ui/ShellGroupSessionOverlay.kt",
+        "$S/domain/GroupSessionModels.kt",
+        "$S/sync/GroupReplay.kt",
+        "$S/sync/QueueingGroupSessionApi.kt",
+        "$S/sync/QueueingParticipantWorkoutApi.kt"
+      ],
+      "deps": ["ep:group-sessions", "scr:active"]
+    },
+    "scr:group-summary": {
+      "files": ["$S/ui/groupsession/GroupSessionSummaryScreen.kt"],
+      "deps": ["ep:group-sessions"]
+    },
+    "scr:drawer": {
+      "files": [
+        "$S/ui/ShellDrawer*.kt",
+        "$S/ui/AppScreens.kt#ShellNavigationMenuOverlay"
+      ],
+      "deps": []
+    },
+    "scr:auth": {
+      "files": [
+        "$S/ui/AuthScreens.kt",
+        "$S/ui/VerifyEmailGate.kt",
+        "$S/ui/RegisterGenderField.kt",
+        "$S/ui/AuthTitle.kt",
+        "$S/ui/SignedOutScreen.kt"
+      ],
+      "deps": []
+    },
+    "c:skeleton": {
+      "files": ["$S/ui/components/{ScreenSkeleton,BroadsheetSkeleton}.kt"]
+    },
+    "be:clock": {
+      "files": ["$B/configurations/ClockConfig.kt"]
+    },
+    "harness": {
+      "files": []
+    },
+    "c:row-grammar": {
+      "files": [
+        "$S/domain/DisplayNames.kt",
+        "$S/domain/WeekModels.kt"
+      ]
+    },
+    "c:date-sheet": {
+      "files": [
+        "$S/ui/workout/DatePickerSheet.kt",
+        "$S/ui/workout/TimePickerSheet.kt"
+      ],
+      "deps": ["c:sheet"]
+    },
+    "c:menu": {
+      "files": ["$S/ui/components/BroadsheetMenu.kt"]
+    },
+    "c:sheet": {
+      "files": [
+        "$S/ui/components/BroadsheetBottomSheet.kt",
+        "$S/ui/components/BroadsheetWheel.kt"
+      ]
+    },
+    "c:form-sheet": {
+      "files": ["$S/ui/components/FormSheet.kt"],
+      "deps": ["c:sheet"]
+    },
+    "c:confirm": {
+      "files": ["$S/ui/components/ConfirmDialog.kt"]
+    },
+    "c:selection": {
+      "files": [
+        "$S/ui/components/Selection*.kt",
+        "$S/ui/components/Searchable*.kt",
+        "$S/ui/components/SearchClearButton.kt"
+      ]
+    },
+    "c:notification": {
+      "files": ["$S/ui/components/Notification*.kt"]
+    },
+    "fe-api:workouts": {
+      "files": [
+        "$S/api/WorkoutApi*.kt",
+        "$S/api/SessionApi*.kt",
+        "$S/domain/WorkoutModels.kt",
+        "$S/domain/Models.kt",
+        "$S/sync/QueueingWorkoutApi.kt",
+        "$S/sync/LocalApply.kt",
+        "$S/sync/LocalPreview.kt",
+        "$S/api/FinishReadinessProblem.kt",
+        "$S/api/WorkoutAnswerApi*.kt",
+        "$S/api/WorkoutHarderApi*.kt",
+        "$S/domain/HarderModels.kt"
+      ],
+      "deps_rev": ["ep:workouts", "ep:prefs", "ep:exercises"]
+    },
+    "fe-api:week": {
+      "files": ["$S/api/WeekApi*.kt"],
+      "deps_rev": ["ep:week", "ep:week-owners"]
+    },
+    "fe-api:body": {
+      "files": [
+        "$S/api/BodyApi*.kt",
+        "$S/sync/BodyLocalApply.kt",
+        "$S/sync/QueueingBodyApi.kt",
+        "$S/api/BodyMeasurementApi*.kt",
+        "$S/api/BodyPaceApi*.kt",
+        "$S/domain/BodyMeasurementModels.kt",
+        "$S/domain/BodyPaceModels.kt"
+      ],
+      "deps_rev": ["ep:body-weight", "ep:body-calories", "ep:body-calc"]
+    },
+    "fe-api:cardio": {
+      "files": ["$S/api/CardioApi*.kt"],
+      "deps_rev": ["ep:cardio"]
+    },
+    "fe-api:friends": {
+      "files": [
+        "$S/api/FriendsApi*.kt",
+        "$S/api/AccessApi*.kt"
+      ],
+      "deps_rev": ["ep:friends", "ep:access"]
+    },
+    "fe-api:profile": {
+      "files": ["$S/api/ProfileApi*.kt"],
+      "deps_rev": ["ep:profile-me", "ep:public-profile"]
+    },
+    "fe-api:group": {
+      "files": ["$S/api/GroupSessionApi*.kt"],
+      "deps_rev": ["ep:group-sessions"]
+    },
+    "area:workout": {
+      "files": ["$S/ui/workout/**"],
+      "touches": ["scr:home", "scr:editor", "scr:active", "scr:pick-a-day", "scr:calendar-grid", "scr:home-rows", "scr:empty-day", "scr:cycles", "scr:generator"]
+    },
+    "area:cardio": {
+      "files": [
+        "$S/ui/cardio/**",
+        "$S/cardio/**"
+      ],
+      "touches": ["scr:cardio-plan", "scr:cardio-log", "scr:cardio-builder", "scr:home-rows"]
+    },
+    "area:body": {
+      "files": ["$S/ui/body/**"],
+      "touches": ["scr:body-weight", "scr:body-calories", "scr:calorie-history", "scr:calculator"]
+    },
+    "area:groupsession": {
+      "files": ["$S/ui/groupsession/**"],
+      "touches": ["scr:group-builder", "scr:group-floor", "scr:group-summary"]
+    },
+    "area:friends": {
+      "files": ["$S/ui/friends/**"],
+      "touches": ["scr:people", "scr:find-people", "scr:person"]
+    },
+    "area:profile": {
+      "files": ["$S/ui/profile/**"],
+      "touches": ["scr:own-profile", "scr:edit-profile"]
+    },
+    "scr:offline": {
+      "files": [
+        "$S/ui/offline/**",
+        "$S/api/offline/**",
+        "$S/sync/{SyncEngine,LocalSync,ChangeQueue,SyncState,SyncNotices,ConflictState}.kt",
+        "$S/platform/{BrowserConnectivity,Connectivity}.kt",
+        "fe:shared/src/wasmJsMain/kotlin/com/gymie/shared/platform/{BrowserConnectivity,Connectivity}*.kt",
+        "fe:webApp/src/wasmJsMain/resources/{sw,service-worker}*.js"
+      ]
+    },
+    "scr:update": {
+      "files": ["$S/ui/update/**"]
+    },
+    "fe-api:candidates": {
+      "files": [],
+      "deps_rev": ["ep:candidates"]
+    },
+    "ep:candidates": {
+      "paths": ["/api/users/**"],
+      "files": [
+        "$B/workout/**/UserWorkoutCandidates*.kt",
+        "$B/workout/**/GroupSessionWorkoutLookup.kt"
+      ],
+      "deps": ["ep:workouts", "ep:access"]
+    },
+    "ctx:workout": {
+      "files": ["$B/workout/**"],
+      "touches": ["ep:workouts", "ep:week", "ep:prefs", "ep:exercises", "ep:candidates", "ep:cycles", "ep:generator", "ep:progression", "ep:next-stage", "ep:training-setup"]
+    },
+    "ctx:tracking": {
+      "files": ["$B/tracking/**"],
+      "touches": ["ep:body-weight", "ep:body-calories", "ep:body-calc"]
+    },
+    "ctx:profile": {
+      "files": ["$B/profile/**"],
+      "touches": ["ep:profile-me", "ep:public-profile", "ep:friends", "ep:access", "ep:slug", "ep:avatar", "ep:week-owners"]
+    },
+    "ctx:groupsession": {
+      "files": ["$B/groupsession/**"],
+      "touches": ["ep:group-sessions", "ep:standing"]
+    },
+    "probe:fe-shell": {
+      "probe": true,
+      "files": [
+        "fe:gradle.properties",
+        "fe:gradlew",
+        "fe:gradlew.bat",
+        "fe:kotlin-js-store/**",
+        "fe:shared/compose-stability.conf",
+        "$S/ui/AppScreens.kt",
+        "$S/ui/ShellDestinationContent.kt",
+        "$S/ui/SessionBoot.kt",
+        "$S/ui/PressSafeScroll.kt",
+        "$S/ui/RevealOnFocus.kt",
+        "$S/ui/FocusedTextBox.kt",
+        "$S/ui/HistoryDepthSync.kt",
+        "$S/ui/Sequencer.kt",
+        "$S/ui/nav/**",
+        "$S/ui/update/**",
+        "$S/ui/offline/**",
+        "$S/ui/components/**",
+        "$S/platform/**",
+        "$S/session/**",
+        "$S/sync/**",
+        "$S/api/**",
+        "$S/domain/**",
+        "fe:shared/src/wasmJsMain/**",
+        "fe:shared/src/skikoMain/**",
+        "fe:webApp/**",
+        "fe:build.gradle.kts",
+        "fe:shared/build.gradle.kts",
+        "fe:settings.gradle.kts",
+        "fe:gradle/**",
+        "fe:package.json",
+        "fe:package-lock.json",
+        "$S/ui/ShellBottomBar.kt",
+        "$S/ui/ShellDestinationSlot.kt",
+        "$S/ui/ShellPeopleDestinations.kt",
+        "$S/ui/ShellSamples.kt"
+      ]
+    },
+    "vis:theme": {
+      "probe": true,
+      "files": [
+        "$S/ui/theme/**",
+        "fe:shared/src/commonMain/composeResources/**",
+        "$S/platform/TextRasterization.kt",
+        "fe:shared/src/wasmJsMain/kotlin/com/gymie/shared/platform/TextRasterization.wasmJs.kt"
+      ]
+    },
+    "inert": {
+      "inert": true,
+      "files": [
+        "fe:.editorconfig",
+        "fe:.flow/**",
+        "fe:.githooks/**",
+        "fe:.gitignore",
+        "fe:shared/karma.config.d/**",
+        "be:.agents/**",
+        "be:.editorconfig",
+        "be:.dockerignore",
+        "be:.env.example",
+        "be:.flow/**",
+        "be:.githooks/**",
+        "be:.gitignore",
+        "be:Dockerfile.*",
+        "be:scripts/**",
+        "be:skills-lock.json",
+        "be:src/app/src/testFixtures/**",
+        "adm:.env.example",
+        "adm:.gitignore",
+        "be:.github/**",
+        "fe:.github/**",
+        "fe:shared/src/androidMain/**",
+        "fe:shared/src/iosMain/**",
+        "fe:shared/src/desktopMain/**",
+        "fe:androidApp/**",
+        "fe:desktopApp/**",
+        "fe:iosApp/**",
+        "fe:**/*Test/**",
+        "fe:**/*.md",
+        "fe:docs/**",
+        "fe:bitbucket-pipelines.yml",
+        "fe:gradle/git-hooks.gradle.kts",
+        "fe:detekt.yml",
+        "fe:scripts/**",
+        "fe:tools/**",
+        "be:**/src/test/**",
+        "be:**/*.md",
+        "be:docs/**",
+        "be:observability/**",
+        "be:deploy/**",
+        "be:infra/**",
+        "be:docker-compose.prod.yml",
+        "be:detekt.yml",
+        "be:shots/**",
+        "be:src/app/src/main/resources/application-prod.yml",
+        "fe:functions/**",
+        "be:src/app/src/main/kotlin/.gitkeep",
+        "pw:scripts/**",
+        "pw:rts/**",
+        "pw:docs/**",
+        "pw:.flow/**",
+        "pw:**/*.md",
+        "pw:.gitignore",
+        "pw:.github/**",
+        "fe:shared/src/dsGallery/**",
+        "fe:shared/src/dsGallery*/**",
+        "adm:.github/**",
+        "adm:docs/**",
+        "adm:**/*.test.{ts,tsx}",
+        "adm:**/*.md"
+      ]
+    },
+    "ep:workouts": {
+      "paths": ["/api/workouts", "/api/workouts/{}", "/api/workouts/{}/**"],
+      "files": [
+        "$B/workout/**/services/idempotency/**",
+        "$B/workout/**/web/dto/**",
+        "$B/workout/**/WorkoutController.kt",
+        "$B/workout/**/services/workout/**",
+        "$B/workout/core/domain/workout/**",
+        "$B/workout/**/persistence/Workout*.kt",
+        "$B/workout/**/persistence/dao/Workout*.kt",
+        "$B/workout/**/ports/persistence/workout/Workout*.kt",
+        "$B/workout/**/web/dto/WorkoutDtos.kt",
+        "$B/workout/**/web/converters/**",
+        "$B/workout/**/web/IdempotencyKeyFilter.kt",
+        "$B/workout/core/exceptions/**",
+        "$B/workout/core/domain/idempotency/**",
+        "$B/workout/**/idempotency/**",
+        "$B/workout/**/IdempotencyKey*.kt",
+        "$B/workout/**/scheduler/**",
+        "$B/workout/core/domain/specification/**",
+        "$B/workout/**/AssignableUuidGenerator.kt",
+        "$B/workout/**/web/WorkoutResponseAssembler.kt",
+        "$B/workout/**/web/validators/**"
+      ],
+      "tables": ["workout", "workout_block", "workout_exercise", "workout_set", "idempotency_key"]
+    },
+    "ep:prefs": {
+      "paths": ["/api/workouts/preferences"],
+      "files": [
+        "$B/workout/**/WorkoutPreferenceController.kt",
+        "$B/workout/**/WorkoutUserPreference*.kt",
+        "$B/workout/core/domain/workout/SessionView.kt"
+      ],
+      "tables": ["workout_user_preference"]
+    },
+    "ep:week": {
+      "paths": ["/api/week"],
+      "files": [
+        "$B/workout/**/WeekController.kt",
+        "$B/workout/**/services/week/**",
+        "$B/workout/core/domain/week/**",
+        "$B/workout/core/ports/social/WeekGroupSessionSource.kt",
+        "$B/groupsession/**/WeekGroupSessionSourceAdapter.kt",
+        "$B/workout/core/ports/cardio/WeekCardioSource.kt"
+      ],
+      "deps": ["ep:workouts", "ep:week-owners"]
+    },
+    "ep:week-owners": {
+      "paths": ["/api/week/owners"],
+      "files": [
+        "$B/workout/core/ports/social/WeekOwnerDirectory.kt",
+        "$B/workout/**/WeekShownOwner*.kt",
+        "$B/profile/**/WeekOwnerDirectoryAdapter.kt"
+      ],
+      "deps": ["ep:access"],
+      "tables": ["week_owner", "shown_owner", "week_hidden_friend"]
+    },
+    "ep:exercises": {
+      "paths": ["/api/exercises", "/admin/exercise", "/admin/exercise/**", "/admin/catalog/**", "/admin/media/**"],
+      "files": [
+        "$B/workout/**/ExerciseCatalog*.kt",
+        "$B/workout/**/catalog/**",
+        "$B/workout/**/CatalogExercise*.kt",
+        "$B/admin/**/Exercise*.kt",
+        "$B/admin/**/catalog/**",
+        "$B/admin/**/Catalog*.kt",
+        "be:src/app/src/main/kotlin/db/migration/catalog/**",
+        "be:src/app/src/main/kotlin/db/migration/V*Catalog*.kt",
+        "be:src/app/src/main/resources/db/catalog/**",
+        "$B/admin/**/MediaPresign*.kt"
+      ],
+      "tables": ["exercise*", "warmup*", "equipment", "muscle_group", "movement_pattern", "step_group", "spine_load", "set_type", "roll_tier", "goal", "load_type", "difficulty", "joint", "gymie_dumbbell"]
+    },
+    "ep:cardio": {
+      "paths": ["/api/cardio-workouts", "/api/cardio-workouts/**"],
+      "files": [
+        "$B/cardio/**",
+        "$B/profile/**/CardioOwnerLookupAdapter.kt",
+        "$B/profile/**/OwnerDistanceUnitLookupAdapter.kt",
+        "$B/workout/core/ports/cardio/**"
+      ],
+      "tables": ["cardio_workout"]
+    },
+    "ep:body-weight": {
+      "paths": ["/api/body", "/api/body/weight", "/api/body/weigh-ins", "/api/body/weigh-ins/**", "/api/body/goal", "/api/body/measurements", "/api/body/measurements/**", "/api/body/pace/**"],
+      "files": [
+        "$B/tracking/**/BodyWeight*.kt",
+        "$B/tracking/**/weight/**",
+        "$B/tracking/**/WeighIn*.kt",
+        "$B/tracking/core/domain/weighin/**",
+        "$B/tracking/**/WeightGoal*.kt",
+        "$B/tracking/**/BodyMeasurement*.kt",
+        "$B/tracking/**/BodyPace*.kt",
+        "$B/tracking/**/measurement/**",
+        "$B/tracking/**/pace/**"
+      ],
+      "tables": ["weigh_in", "body_goal", "body_measurement*", "measurement_prefs", "pace_check", "pace_notice"]
+    },
+    "ep:body-calories": {
+      "paths": ["/api/body", "/api/body/calories", "/api/body/entries", "/api/body/targets", "/api/body/targets/**", "/api/body/periods", "/api/body/periods/**", "/api/body/{}"],
+      "files": [
+        "$B/tracking/**/BodyCalories*.kt",
+        "$B/tracking/**/calories/**",
+        "$B/tracking/**/calorietarget/**",
+        "$B/tracking/**/CalorieTarget*.kt",
+        "$B/tracking/**/NotCounted*.kt",
+        "$B/tracking/**/CalorieHistory*.kt"
+      ],
+      "tables": ["calorie_target", "not_counted_period"]
+    },
+    "ep:body-calc": {
+      "paths": ["/api/body", "/api/body/calculate", "/api/body/calculate/**"],
+      "files": [
+        "$B/tracking/**/CalorieCalculator*.kt",
+        "$B/tracking/**/calculator/**",
+        "$B/profile/**/ProfileBodyFacts*.kt",
+        "$B/tracking/core/domain/profile/**",
+        "$B/tracking/core/ports/profile/**",
+        "$B/tracking/infrastructure/integrations/profile/**"
+      ]
+    },
+    "ep:profile-me": {
+      "paths": ["/api/profile/me"],
+      "files": [
+        "$B/profile/**/ProfileController.kt",
+        "$B/profile/**/web/converters/Profile*.kt",
+        "$B/profile/**/web/dto/**",
+        "$B/profile/**/services/profile/Profile*.kt",
+        "$B/profile/**/services/profile/impl/Profile*.kt",
+        "$B/profile/core/domain/profile/**",
+        "$B/profile/**/persistence/Profile*.kt",
+        "$B/profile/**/ProfileRepository.kt",
+        "$B/profile/**/UserIdentity*.kt",
+        "$B/profile/**/ProfileEnumConverters.kt",
+        "$B/profile/**/ProfileJpaDao.kt",
+        "$B/profile/**/ProfileEntity.kt",
+        "$B/profile/**/HeightWebConverter.kt",
+        "$B/profile/**/Activity*.kt"
+      ],
+      "tables": ["user_profile"]
+    },
+    "ep:public-profile": {
+      "paths": ["/api/profiles/**"],
+      "files": [
+        "$B/profile/**/PublicProfile*.kt",
+        "$B/profile/core/domain/profile/specification/**",
+        "$B/profile/core/domain/friendship/ViewerState.kt"
+      ],
+      "deps": ["ep:profile-me", "ep:access"]
+    },
+    "ep:slug": {
+      "paths": ["/api/profile/me/slug", "/api/profile/slug-available"],
+      "files": [
+        "$B/profile/**/Slug*.kt",
+        "$B/profile/**/RetiredSlugProbeAdapter.kt"
+      ],
+      "tables": ["slug_history"]
+    },
+    "ep:avatar": {
+      "paths": ["/api/profile/me/avatar"],
+      "files": [
+        "$B/profile/**/Avatar*.kt",
+        "$B/profile/**/integrations/s3/**"
+      ]
+    },
+    "ep:friends": {
+      "paths": ["/api/friends", "/api/friends/**"],
+      "files": [
+        "$B/profile/**/Friend*.kt",
+        "$B/profile/**/services/friendship/**",
+        "$B/profile/core/domain/friendship/**",
+        "$B/profile/**/ports/persistence/profile/Friendship*.kt",
+        "$B/profile/**/PersonSearch*.kt"
+      ],
+      "tables": ["friendship", "friend_request"]
+    },
+    "ep:access": {
+      "paths": ["/api/access", "/api/access/**"],
+      "files": [
+        "$B/profile/**/Access*.kt",
+        "$B/profile/**/access/**",
+        "$B/profile/**/FullAccess*.kt",
+        "$B/profile/**/fullaccess/**",
+        "$B/profile/core/services/TargetResolution.kt",
+        "$B/common/domain/access/**",
+        "$B/profile/**/ParticipantDirectoryAdapter.kt"
+      ],
+      "deps": ["ep:friends"],
+      "tables": ["access_grant", "full_access_grant"]
+    },
+    "ep:switch": {
+      "paths": ["/api/session/**", "/api/auth/me"],
+      "files": [
+        "$B/auth/**/SessionController.kt",
+        "$B/auth/**/session/**",
+        "$B/auth/**/SwitchGrantProbe*.kt",
+        "$B/auth/**/switch/**",
+        "$B/profile/**/SwitchGrantProbeAdapter.kt"
+      ],
+      "deps": ["ep:access"]
+    },
+    "ep:group-sessions": {
+      "paths": ["/api/group-sessions", "/api/group-sessions/**"],
+      "files": ["$B/groupsession/**"],
+      "deps": ["ep:workouts", "ep:access"],
+      "tables": ["group_session", "group_session_participant"]
+    },
+    "probe:be-shell": {
+      "probe": true,
+      "files": [
+        "$B/auth/**",
+        "$B/invite/**",
+        "$B/admin/**/AdminAuth*.kt",
+        "$B/admin/**/Invite*.kt",
+        "$B/admin/**/AdminUser*.kt",
+        "$B/admin/**",
+        "$B/common/**",
+        "$B/dev/**",
+        "$B/configurations/**",
+        "$B/GymieApplication.kt",
+        "$B/**/configurations/**",
+        "$B/**/exceptions/**",
+        "$B/**/*ExceptionHandler.kt",
+        "be:src/app/src/main/resources/logback-spring.xml",
+        "$B/profile/**/ProfileInitializerAdapter.kt"
+      ]
+    },
+    "all:be-runtime": {
+      "all": true,
+      "files": [
+        "be:gradle.properties",
+        "be:gradlew",
+        "be:gradlew.bat",
+        "be:src/gateway/**",
+        "be:src/app/src/main/resources/application.yml",
+        "be:src/app/src/main/resources/application-dev.yml",
+        "be:src/app/src/main/resources/application-local.yml",
+        "be:build.gradle.kts",
+        "be:src/app/build.gradle.kts",
+        "be:gradle/**",
+        "be:buildSrc/**",
+        "be:settings.gradle.kts",
+        "be:docker-compose.yml"
+      ]
+    },
+    "named:api-breadth": {
+      "named": ["tests/profile.spec.ts", "tests/body.spec.ts", "tests/session-player.spec.ts", "tests/friends.spec.ts", "fidelity/cardio.spec.ts", "tests/group-sessions.spec.ts", "tests/templates.spec.ts", "tests/cycles.spec.ts", "tests/calendar.spec.ts"]
+    },
+    "named:unowned": {
+      "named": ["tests/profile.spec.ts", "tests/body.spec.ts", "tests/session-player.spec.ts", "tests/friends.spec.ts", "fidelity/cardio.spec.ts", "tests/group-sessions.spec.ts", "tests/templates.spec.ts", "tests/cycles.spec.ts", "tests/calendar.spec.ts"]
+    },
+    "all:pw-harness": {
+      "all": true,
+      "files": [
+        "pw:playwright.config.ts",
+        "pw:package.json",
+        "pw:package-lock.json",
+        "pw:tsconfig.json"
+      ]
+    },
+    "ep:cycles": {
+      "paths": ["/api/cycles", "/api/cycles/**", "/api/workouts/{}/move", "/api/workouts/{}/cycle-skip", "/api/workouts/{}/put-back"],
+      "files": [
+        "$B/workout/**/Cycle*.kt",
+        "$B/workout/core/domain/cycle/**",
+        "$B/workout/core/services/cycle/**",
+        "$B/workout/**/persistence/cycle/**",
+        "$B/cardio/core/services/cycle/**"
+      ],
+      "deps": ["ep:workouts", "ep:generator", "ep:templates", "ep:cardio"],
+      "tables": ["cycle", "cycle_undo"]
+    },
+    "ep:generator": {
+      "paths": ["/api/generator/**"],
+      "files": [
+        "$B/workout/**/Generator*.kt",
+        "$B/workout/core/domain/generator/**",
+        "$B/workout/core/services/generator/**"
+      ],
+      "deps": ["ep:exercises", "ep:training-setup"],
+      "tables": ["member_generator_prefs", "member_never_roll", "exercise_switch"]
+    },
+    "ep:progression": {
+      "paths": ["/api/progression/**"],
+      "files": [
+        "$B/workout/**/Progression*.kt",
+        "$B/workout/core/domain/progression/**",
+        "$B/workout/core/services/progression/**"
+      ],
+      "deps": ["ep:workouts"]
+    },
+    "ep:next-stage": {
+      "paths": ["/api/training/**"],
+      "files": [
+        "$B/workout/**/NextStage*.kt",
+        "$B/workout/core/domain/nextstage/**",
+        "$B/workout/core/services/nextstage/**"
+      ],
+      "deps": ["ep:cycles"],
+      "tables": ["next_stage_sheet"]
+    },
+    "ep:training-setup": {
+      "paths": ["/api/workouts/training-setup", "/api/workouts/training-setup/**", "/admin/training-setup-defaults", "/admin/training-setup-defaults/**"],
+      "files": [
+        "$B/workout/**/TrainingSetup*.kt",
+        "$B/workout/core/domain/trainingsetup/**",
+        "$B/workout/core/services/trainingsetup/**",
+        "$B/admin/**/TrainingSetupDefaults*.kt"
+      ],
+      "tables": ["member_dumbbell", "member_equipment", "member_plate", "member_cardio_activity", "member_race"]
+    },
+    "ep:setup": {
+      "paths": ["/api/auth/setup/**"],
+      "files": [
+        "$B/auth/**/Setup*.kt",
+        "$B/auth/**/setup/**"
+      ],
+      "deps": ["ep:training-setup", "ep:profile-me"]
+    },
+    "ep:templates": {
+      "paths": ["/api/templates", "/api/templates/**", "/api/week-programs", "/api/week-programs/**", "/api/warm-ups/**", "/admin/templates", "/admin/templates/**", "/admin/week-programs", "/admin/week-programs/**", "/admin/warm-up-moves", "/admin/warm-up-moves/**"],
+      "files": [
+        "$B/template/**",
+        "$B/admin/**/AdminTemplate*.kt",
+        "$B/admin/**/AdminWeekProgram*.kt",
+        "$B/admin/**/AdminWarmUpMove*.kt",
+        "be:src/app/src/main/kotlin/db/migration/V48TemplatesRelease.kt",
+        "be:src/app/src/main/resources/db/v48/**"
+      ],
+      "deps": ["ep:exercises", "ep:workouts"],
+      "tables": ["workout_template", "week_program", "week_program_item"]
+    },
+    "ep:standing": {
+      "paths": ["/api/standing-sessions", "/api/standing-sessions/**"],
+      "files": [
+        "$B/groupsession/**/standing/**",
+        "$B/groupsession/**/Standing*.kt"
+      ],
+      "deps": ["ep:group-sessions", "ep:friends", "ep:access"],
+      "tables": ["standing_*"]
+    },
+    "ep:notifications": {
+      "paths": ["/api/push/**", "/api/notifications/**", "/api/rest-alarms/**"],
+      "files": ["$B/notification/**"],
+      "tables": ["notification_*", "push_subscription", "job_claim"]
+    },
+    "ep:units": {
+      "paths": ["/api/units"],
+      "files": ["$B/profile/**/Units*.kt"],
+      "deps": ["ep:profile-me"]
+    },
+    "ctx:template": {
+      "files": ["$B/template/**"],
+      "touches": ["ep:templates"]
+    },
+    "scr:templates": {
+      "files": ["$S/ui/template/**"],
+      "deps": ["ep:templates", "c:sheet", "c:menu"]
+    },
+    "scr:cycles": {
+      "files": [
+        "$S/ui/cycle/**",
+        "$S/ui/nextstage/**"
+      ],
+      "deps": ["ep:cycles", "ep:next-stage", "c:sheet"]
+    },
+    "scr:generator": {
+      "files": [
+        "$S/ui/generator/**",
+        "$S/domain/GeneratorModels.kt"
+      ],
+      "deps": ["ep:generator", "c:sheet"]
+    },
+    "scr:train-together": {
+      "files": ["$S/ui/traintogether/**"],
+      "deps": ["ep:standing", "c:sheet"]
+    },
+    "scr:setup": {
+      "files": ["$S/ui/setup/**"],
+      "deps": ["ep:setup", "ep:training-setup"]
+    },
+    "scr:rest": {
+      "files": ["$S/ui/rest/**"],
+      "deps": ["ep:notifications", "scr:active"]
+    },
+    "scr:guides": {
+      "files": ["$S/ui/guides/**"]
+    },
+    "scr:friend-page": {
+      "files": ["$S/ui/friendpage/**"],
+      "deps": ["ep:friends", "ep:access"]
+    },
+    "scr:training-setup": {
+      "files": [
+        "$S/ui/settings/**",
+        "$S/ui/LocalTrainingSetup.kt",
+        "$S/ui/TrainingRoom.kt"
+      ],
+      "deps": ["ep:training-setup", "ep:notifications", "c:sheet"]
+    },
+    "fe-api:templates": {
+      "files": [
+        "$S/api/TemplateApi*.kt",
+        "$S/api/WeekProgramApi*.kt",
+        "$S/domain/TemplateModels.kt",
+        "$S/domain/WeekProgramWriteRequest.kt"
+      ],
+      "deps_rev": ["ep:templates"]
+    },
+    "fe-api:cycles": {
+      "files": [
+        "$S/api/CycleApi*.kt",
+        "$S/api/NextStageApi*.kt",
+        "$S/domain/CycleModels.kt",
+        "$S/domain/CycleCardioModels.kt",
+        "$S/domain/NextStage.kt"
+      ],
+      "deps_rev": ["ep:cycles", "ep:next-stage"]
+    },
+    "fe-api:generator": {
+      "files": ["$S/api/GeneratorApi*.kt"],
+      "deps_rev": ["ep:generator"]
+    },
+    "fe-api:training-setup": {
+      "files": [
+        "$S/api/TrainingSetupApi*.kt",
+        "$S/api/MachineSetup.kt",
+        "$S/domain/Plates.kt"
+      ],
+      "deps_rev": ["ep:training-setup"]
+    },
+    "fe-api:standing": {
+      "files": [
+        "$S/api/StandingSessionApi*.kt",
+        "$S/domain/StandingSessionModels.kt"
+      ],
+      "deps_rev": ["ep:standing"]
+    },
+    "fe-api:notifications": {
+      "files": [
+        "$S/api/PushApi*.kt",
+        "$S/api/NotificationSettingsApi*.kt"
+      ],
+      "deps_rev": ["ep:notifications"]
+    },
+    "adm:templates": {
+      "files": [
+        "adm:app/(admin)/template/**",
+        "adm:app/(admin)/week-program/**",
+        "adm:app/(admin)/warm-up/**",
+        "adm:components/Template*.tsx",
+        "adm:components/WeekProgram*.tsx",
+        "adm:components/WarmUpMoveForm.tsx",
+        "adm:components/DeleteMoveButton.tsx",
+        "adm:components/PreparesField.tsx",
+        "adm:lib/api/templates.ts",
+        "adm:lib/api/weekPrograms.ts",
+        "adm:lib/api/warmUps.ts",
+        "adm:lib/frameGeometry.ts"
+      ],
+      "deps": ["ep:templates"]
+    },
+    "adm:training-setup": {
+      "files": [
+        "adm:app/(admin)/training-setup/**",
+        "adm:lib/api/trainingSetupDefaults.ts"
+      ],
+      "deps": ["ep:training-setup"]
+    },
+    "adm:exercises": {
+      "files": [
+        "adm:app/(admin)/exercise/**",
+        "adm:components/Exercise*.tsx",
+        "adm:components/Goal*.tsx",
+        "adm:components/ChipMultiSelect.tsx",
+        "adm:lib/api/exercises.ts",
+        "adm:lib/api/catalog.ts",
+        "adm:lib/api/media.ts",
+        "adm:lib/exercisePrefill.ts",
+        "adm:lib/goals.ts"
+      ],
+      "deps": ["ep:exercises"]
+    },
+    "probe:adm-shell": {
+      "probe": true,
+      "files": [
+        "adm:app/**",
+        "adm:components/**",
+        "adm:lib/**",
+        "adm:middleware.ts",
+        "adm:*.{ts,mjs,json,jsonc}",
+        "adm:styles.d.ts",
+        "adm:package-lock.json"
+      ]
+    },
+    "c:app-shell": {
+      "files": [
+        "$S/ui/AuthenticatedShellContent.kt",
+        "$S/ui/BootChrome.kt"
+      ]
+    },
+    "c:page-failed": {
+      "files": ["$S/ui/components/PageFailed.kt"]
+    },
+    "c:completion": {
+      "files": ["$S/ui/components/CompletionSummaryCard.kt"]
+    }
+  }
+}

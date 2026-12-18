@@ -136,6 +136,15 @@ The stack keeps a remembered green result per spec under a key made of content, 
   tests calling the changed function.
 - An added private constant nothing reads changes the key; the script ignores it.
 
+## The gymie graph with every file owned
+
+`fixtures/gymie/graph.json` is the suite's `rts/graph.json` (at 4a20f19) with the 53 files no
+node owned given an owner; `graph.json.diff` beside it shows the lines. Tooling, editor, hook,
+Docker, agent, script and test-fixture files become `inert`; the Gradle wrapper and properties,
+the wasm lock files and the Compose stability config, which change what is built, join the
+build nodes (`all:be-runtime`, `probe:fe-shell`). Use it with `--graph` until the suite's graph
+carries the same lines.
+
 ## Limits
 
 - The answer is only as good as the graph: a dependency it does not record is not seen. The lint
