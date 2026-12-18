@@ -66,7 +66,7 @@ followed over `deps`: the result is the spec's closure (`analyze --units` shows 
 | `helpers` | the Playwright files it imports, followed through their imports |
 | `config` | `playwright.config.ts` and what it imports |
 | a node id (`scr:cardio-plan`, `ep:cycles`) | everything the node owns, for every node whose change reaches the spec (below) |
-| `route:<path>` (`route:/api/week`) | the backend code serving the route, for the specs naming the path and those reaching a screen whose API method calls it |
+| `route:<path>` (`route:/api/week`) | the backend code serving the route, for the specs naming the path (in their text or the helpers they call) and those driving a screen whose API method calls it: a screen they link by hand or through their tags, not one they reach only through another node's `deps` |
 | `smoke` | gateway code and settings, Spring's own keys, keys nothing reads: for the smoke specs (those with `@smoke` tests, and the `api/` suite) |
 | `migrations` | migrations naming no table, or one no node owns: every spec |
 | `unowned` | every file no node owns: every spec |

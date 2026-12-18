@@ -945,6 +945,13 @@ impl Model {
         for spec in &units {
             let spec_facts = project.spec_facts(spec);
             let closure = project.closure(spec, &spec_facts);
+            // What the spec drives, for the screens calling a route: the screens it links itself
+            // (by hand or through its tags), and every other node its links reach. A screen it
+            // reaches only through another node's `deps` is not one it drives.
+            let mut links = project.hand_links(spec);
+            links.extend(project.derived_links(&spec_facts));
+            let drives =
+                |n: &str| links.contains(n) || (closure.contains(n) && !n.starts_with("scr:"));
             // The smoke tail of `rts-select.mjs`: the specs with `@smoke` tests, and the API suite.
             let smoke = spec.starts_with("api/") || project.spec_text(spec).contains("@smoke");
             let own = assets.remove(spec.as_str()).unwrap_or_default();
@@ -961,7 +968,7 @@ impl Model {
                     Target::Route(r) => {
                         let (pattern, nodes) = &route_reach[r.as_str()];
                         spec_facts.endpoints.iter().any(|e| pattern.is_match(e))
-                            || nodes.iter().any(|n| closure.contains(n))
+                            || nodes.iter().any(|n| drives(n))
                     }
                     Target::Smoke => smoke,
                     Target::Migrations | Target::Unowned => true,
@@ -1548,6 +1555,36 @@ mod tests {
             )
         });
         assert_eq!(got, stale(&[(PLAN, &["ep:plan"])]));
+    }
+
+    #[test]
+    fn a_route_reaches_the_specs_driving_a_screen_that_calls_it_not_those_depending_on_one() {
+        let f = Fixture::new();
+        // The plan screen depends on the body screen; only the body spec drives it.
+        f.write(
+            "pw/rts/graph.json",
+            &testkit::GRAPH.replace(
+                r#""deps": ["ep:plan"]"#,
+                r#""deps": ["ep:plan", "scr:body"]"#,
+            ),
+        );
+        f.write(
+            "fe/shared/src/api/BodyApiImpl.kt",
+            "class BodyApiImpl : BodyApi {\n    override suspend fun add() = post(\"api/body/weigh-ins\")\n}\n",
+        );
+        f.write(
+            "fe/shared/src/ui/body/BodyScreen.kt",
+            "fun BodyScreen(api: BodyApi) { Modifier.testTag(\"body_row_$i\"); api.add() }\n",
+        );
+        let controller = "be/src/app/src/main/kotlin/body/BodyController.kt";
+        let text = |body: &str| {
+            format!(
+                "@RequestMapping(\"/api/body\")\nclass BodyController {{\n    @PostMapping(\"/weigh-ins\")\n    fun add() = {body}\n}}\n"
+            )
+        };
+        f.write(controller, &text("1"));
+        let got = stale_after(&f, |f| f.write(controller, &text("2")));
+        assert_eq!(got, stale(&[(BODY, &["route:/api/body/weigh-ins"])]));
     }
 
     #[test]
