@@ -120,10 +120,6 @@ Some files are split before ownership:
   handlers there naming it, when only handlers do, and otherwise goes to the file's owners. So a
   handler starting to call a library function (`.trim()`) does not move an unrelated project
   function of the same name onto its route.
-  A member function called on a receiver whose type the caller's file declares (`repo: Repo`,
-  `val repo = Repo(`, `Repo.of()`) counts only when that type is one its class can be (the
-  class, its supertypes, or a type extending it); any other use of the name still counts. A
-  private function serves the routes of the functions of its file calling it, followed.
 - A Kotlin file with declarations owned apart: each such declaration to its own node, the rest
   of the file to the file's owners.
 
@@ -197,6 +193,10 @@ Use it with `--graph` until the suite's graph carries the same lines.
   can run, found by name from source, was tried and dropped: by name, the code a spec drives
   reaches about 92% of the frontend's declarations even within Kotlin's import rules, so it
   selected the same specs as file keys and made `analyze` slower.
+- Resolving a backend call by its receiver's declared type was tried and dropped: on the
+  measured faults it changed no selection (the remaining width comes from node-level fallbacks
+  and from which specs reach a route, not from name collisions), and following a private
+  function through its file's callers picked one more spec for the week fault.
 - The running stack is not checked: results describe the checkouts, and are only true when the
   services under test were built from them.
 - Per test, a helper reached only by being passed as a value without its name appearing in the
