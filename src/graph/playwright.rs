@@ -26,6 +26,9 @@ struct Suite {
 
 #[derive(Deserialize)]
 struct Spec {
+    /// The line of the test's `test(` call.
+    #[serde(default)]
+    line: usize,
     #[serde(default)]
     tests: Vec<Test>,
 }
@@ -56,6 +59,15 @@ struct Tally {
 /// ran passed on its first try: a flaky test, one that needed a retry, fails it. A spec whose
 /// tests were all skipped has no result.
 pub fn results(text: &str, root: &Path) -> Result<HashMap<String, UnitResult>> {
+    tally(text, root, false)
+}
+
+/// One result per test that ran, as `<spec>:<line>`, passing only when it passed first time.
+pub fn test_results(text: &str, root: &Path) -> Result<HashMap<String, UnitResult>> {
+    tally(text, root, true)
+}
+
+fn tally(text: &str, root: &Path, by_test: bool) -> Result<HashMap<String, UnitResult>> {
     let report: Report =
         serde_json::from_str(text).context("reading the Playwright JSON report")?;
     let mut tallies: HashMap<String, Tally> = HashMap::new();
@@ -68,8 +80,17 @@ pub fn results(text: &str, root: &Path) -> Result<HashMap<String, UnitResult>> {
             .unwrap_or(file)
             .to_string_lossy()
             .into_owned();
-        for test in suite.specs.iter().flat_map(|s| &s.tests) {
-            let tally = tallies.entry(file.clone()).or_default();
+        for (spec, test) in suite
+            .specs
+            .iter()
+            .flat_map(|s| s.tests.iter().map(move |t| (s, t)))
+        {
+            let unit = if by_test {
+                format!("{file}:{}", spec.line)
+            } else {
+                file.clone()
+            };
+            let tally = tallies.entry(unit).or_default();
             tally.seconds += test.results.iter().map(|r| r.duration).sum::<f64>() / 1000.0;
             match test.status.as_str() {
                 "skipped" => {}
@@ -136,6 +157,25 @@ mod tests {
         assert_eq!(passed("tests/skipped.spec.ts"), None);
         assert_eq!(results["tests/a.spec.ts"].seconds, 1.5);
         assert_eq!(results["tests/flaky.spec.ts"].seconds, 0.4);
+    }
+
+    #[test]
+    fn tests_are_told_apart_by_their_line() {
+        let report = format!(
+            r#"{{"suites": [{{"file": "tests/a.spec.ts", "specs": [
+              {{"file": "tests/a.spec.ts", "line": 4, "tests": [{}]}},
+              {{"file": "tests/a.spec.ts", "line": 9, "tests": [{}, {}]}},
+              {{"file": "tests/a.spec.ts", "line": 12, "tests": [{}]}}]}}]}}"#,
+            test("expected", &[1000.0]),
+            test("expected", &[1.0]),
+            test("flaky", &[1.0, 1.0]),
+            test("skipped", &[]),
+        );
+        let results = test_results(&report, Path::new("/pw")).unwrap();
+        let passed = |s: &str| results.get(s).map(|r| r.passed);
+        assert_eq!(passed("tests/a.spec.ts:4"), Some(true));
+        assert_eq!(passed("tests/a.spec.ts:9"), Some(false));
+        assert_eq!(passed("tests/a.spec.ts:12"), None);
     }
 
     #[test]

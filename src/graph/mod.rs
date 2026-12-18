@@ -42,6 +42,10 @@ pub struct Target {
     /// An argument for `playwright test`; repeat for more (--pw-arg=--workers=5).
     #[arg(long = "pw-arg", global = true, allow_hyphen_values = true)]
     pw_args: Vec<String>,
+    /// A unit is a test (`<spec>:<line>`), keyed on its own body, the spec's hooks and the rest
+    /// of the spec outside its tests, and the helpers it runs; by default a unit is a spec file.
+    #[arg(long, global = true)]
+    per_test: bool,
 }
 
 fn parse_repo(value: &str) -> Result<(String, String), String> {
@@ -59,6 +63,7 @@ pub struct GraphStack {
     /// Prefix and resolved root of every other checkout.
     repos: Vec<(String, PathBuf)>,
     pw_args: Vec<String>,
+    per_test: bool,
 }
 
 impl GraphStack {
@@ -75,7 +80,18 @@ impl GraphStack {
             root,
             repos,
             pw_args: target.pw_args,
+            per_test: target.per_test,
         })
+    }
+
+    /// A report's results per unit: per test, or per spec file. In per-test mode a spec that
+    /// runs as one unit (its tests could not be told apart) passes when all its tests do.
+    fn results(&self, text: &str) -> Result<HashMap<String, UnitResult>> {
+        let mut results = playwright::results(text, &self.root)?;
+        if self.per_test {
+            results.extend(playwright::test_results(text, &self.root)?);
+        }
+        Ok(results)
     }
 
     fn project(&self) -> Result<Project> {
@@ -187,7 +203,7 @@ impl Stack for GraphStack {
                 errors.join("\n  ")
             );
         }
-        Ok(Box::new(Model::build(&project)?))
+        Ok(Box::new(Model::build(&project, self.per_test)?))
     }
 
     fn execute(&self, units: &[String], _watch: &HashSet<String>) -> Result<Execution> {
@@ -203,7 +219,7 @@ impl Stack for GraphStack {
             .context("starting npx playwright test")?;
         let exit = status.code().unwrap_or(1);
         let results = match fs::read_to_string(&report) {
-            Ok(text) => playwright::results(&text, &self.root)?,
+            Ok(text) => self.results(&text)?,
             Err(_) => HashMap::new(),
         };
         Ok(Execution {
@@ -230,10 +246,10 @@ impl Stack for GraphStack {
         }
         let text =
             fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        playwright::results(&text, &self.root)
+        self.results(&text)
     }
 
-    /// The spec path, as `playwright test` takes it.
+    /// The spec path, or `<spec>:<line>`, as `playwright test` takes it.
     fn filter_lines(&self, unit: &str) -> Vec<String> {
         vec![unit.to_string()]
     }

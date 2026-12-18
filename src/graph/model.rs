@@ -416,6 +416,47 @@ impl Project {
         self.graph.closure(start)
     }
 
+    /// The hash of the imported helper files as one test runs them: each file without the
+    /// helper definitions the test does not reach. A definition is reached when the test's
+    /// text, a local helper it reaches, or a reached definition names it; the helpers every spec
+    /// runs (`plumbing`) and everything outside a definition always count.
+    fn called_helpers_hash(
+        &self,
+        files: &BTreeSet<String>,
+        own: &str,
+        local: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        static WORD: LazyLock<Regex> = LazyLock::new(|| re(r"[A-Za-z_$][\w$]*"));
+        let start = format!(
+            "{own}\n{}",
+            facts::reach(own, local, &BTreeMap::new(), &BTreeSet::new())
+        );
+        let mut reached: BTreeSet<&str> = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(text) = stack.pop() {
+            for w in WORD.find_iter(&text) {
+                if let Some((name, def)) = self.helper_defs.get_key_value(w.as_str())
+                    && reached.insert(name.as_str())
+                {
+                    stack.push(def.clone());
+                }
+            }
+        }
+        let mut digest = Digest::new();
+        for f in files {
+            let mut text = self.pw_texts.get(f).cloned().unwrap_or_default();
+            for (name, def) in text::helper_defs(&text.clone()) {
+                if !reached.contains(name.as_str()) && !self.graph.plumbing.contains(&name) {
+                    text = text.replacen(&def, "", 1);
+                }
+            }
+            digest
+                .field(f)
+                .field(&of_bytes(&text::normalized(f, text.as_bytes())));
+        }
+        Ok(digest.finish())
+    }
+
     /// Whether a Playwright file is a spec, a spec's asset (snapshots, mockups) or a helper:
     /// what a spec's own components cover.
     pub fn suite_file(&self, rel: &str) -> bool {
@@ -854,15 +895,27 @@ fn name(s: &str) -> &'static str {
     n
 }
 
+/// A unit before its graph components: its id, its facts, and the hashes of its own text and of
+/// the helpers it runs.
+struct Unit {
+    id: String,
+    facts: Facts,
+    spec: String,
+    helpers: String,
+}
+
 /// The specs and their keys.
 pub struct Model {
+    id: &'static str,
     units: Vec<String>,
     parts: HashMap<String, Components>,
     facts: HashMap<String, Value>,
 }
 
 impl Model {
-    pub fn build(project: &Project) -> Result<Model> {
+    /// The model of every spec, or, `per_test`, of every test of every spec (`<spec>:<line>`; a
+    /// spec whose tests cannot be told apart stays one unit).
+    pub fn build(project: &Project, per_test: bool) -> Result<Model> {
         let graph = &project.graph;
         // Every file's pieces, by where they go.
         let mut pieces: BTreeMap<Target, Digest> = BTreeMap::new();
@@ -940,31 +993,79 @@ impl Model {
                 (r, (pattern, nodes))
             })
             .collect();
-        let mut parts = HashMap::new();
         let mut facts = HashMap::new();
+        let mut all_units = Vec::new();
         for spec in &units {
-            let spec_facts = project.spec_facts(spec);
-            let closure = project.closure(spec, &spec_facts);
-            // What the spec drives, for the screens calling a route: the screens it links itself
+            let own = assets.remove(spec.as_str()).unwrap_or_default();
+            let mut helpers = imports(project, spec);
+            helpers.remove(spec);
+            let text = project.spec_text(spec);
+            let tests = if per_test {
+                text::spec_tests(text).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if tests.is_empty() {
+                let unit = Unit {
+                    id: spec.clone(),
+                    facts: project.spec_facts(spec),
+                    spec: hash_files(&own)?,
+                    helpers: hash_files(&helpers)?,
+                };
+                all_units.push((spec.as_str(), unit));
+                continue;
+            }
+            // Outside every test: imports, hooks, local helpers, describe heads.
+            let mut outside = String::new();
+            let mut at = 0;
+            for t in &tests {
+                outside.push_str(&text[at..t.start]);
+                at = t.end;
+            }
+            outside.push_str(&text[at..]);
+            let mut assets_only = own.clone();
+            assets_only.remove(spec);
+            let assets_hash = hash_files(&assets_only)?;
+            let hooks = text::hooks(text);
+            let local = text::helper_defs(text);
+            for t in &tests {
+                let body = &text[t.start..t.end];
+                let spec_hash = Digest::new()
+                    .field(&assets_hash)
+                    .field(&of_bytes(&text::normalized(spec, outside.as_bytes())))
+                    .field(&of_bytes(&text::normalized(spec, body.as_bytes())))
+                    .finish();
+                let own_text = format!("{body}\n{hooks}");
+                let unit = Unit {
+                    id: format!("{spec}:{}", t.line),
+                    facts: facts::of_spec(&own_text, &local, &project.helper_defs, &graph.plumbing),
+                    spec: spec_hash,
+                    helpers: project.called_helpers_hash(&helpers, &own_text, &local)?,
+                };
+                all_units.push((spec.as_str(), unit));
+            }
+        }
+        let mut parts = HashMap::new();
+        for (spec, unit) in &all_units {
+            let spec_facts = &unit.facts;
+            let mut links = project.hand_links(spec);
+            links.extend(project.derived_links(spec_facts));
+            let closure = graph.closure(links.iter().copied());
+            // What the unit drives, for the screens calling a route: the screens it links itself
             // (by hand or through its tags), and every other node its links reach. A screen it
             // reaches only through another node's `deps` is not one it drives.
-            let mut links = project.hand_links(spec);
-            links.extend(project.derived_links(&spec_facts));
             let drives =
                 |n: &str| links.contains(n) || (closure.contains(n) && !n.starts_with("scr:"));
             // The smoke tail of `rts-select.mjs`: the specs with `@smoke` tests, and the API suite.
             let smoke = spec.starts_with("api/") || project.spec_text(spec).contains("@smoke");
-            let own = assets.remove(spec.as_str()).unwrap_or_default();
-            let mut helpers = imports(project, spec);
-            helpers.remove(spec);
             let mut c = Components::from([
-                ("spec", hash_files(&own)?),
-                ("helpers", hash_files(&helpers)?),
+                ("spec", unit.spec.clone()),
+                ("helpers", unit.helpers.clone()),
                 ("config", config.clone()),
             ]);
             for (target, hash) in &pieces {
                 let reaches = match target {
-                    Target::Node(id) => affects(graph, id, spec, &closure, smoke),
+                    Target::Node(id) => affects(graph, id, &unit.id, &closure, smoke),
                     Target::Route(r) => {
                         let (pattern, nodes) = &route_reach[r.as_str()];
                         spec_facts.endpoints.iter().any(|e| pattern.is_match(e))
@@ -985,18 +1086,20 @@ impl Model {
                 }
             }
             facts.insert(
-                spec.clone(),
+                unit.id.clone(),
                 json!({
                     "links": project.hand_links(spec),
-                    "derived": project.derived_links(&spec_facts),
+                    "derived": project.derived_links(spec_facts),
                     "closure": closure,
                     "smoke": smoke,
                     "components": c.keys().collect::<Vec<_>>(),
                 }),
             );
-            parts.insert(spec.clone(), c);
+            parts.insert(unit.id.clone(), c);
         }
+        let units = all_units.into_iter().map(|(_, u)| u.id).collect();
         Ok(Model {
+            id: if per_test { "graph-test-1" } else { "graph-1" },
             units,
             parts,
             facts,
@@ -1005,7 +1108,9 @@ impl Model {
 }
 
 /// Whether a change to what node `id` owns reaches the spec, as `rts-select.mjs` decides it.
-fn affects(graph: &Graph, id: &str, spec: &str, closure: &BTreeSet<&str>, smoke: bool) -> bool {
+/// `unit` is a spec, or one of its tests as `<spec>:<line>`; `named` lists either.
+fn affects(graph: &Graph, id: &str, unit: &str, closure: &BTreeSet<&str>, smoke: bool) -> bool {
+    let spec = unit.rsplit_once(':').map_or(unit, |(s, _)| s);
     let Some(node) = graph.nodes.get(id) else {
         return false;
     };
@@ -1019,13 +1124,15 @@ fn affects(graph: &Graph, id: &str, spec: &str, closure: &BTreeSet<&str>, smoke:
         closure.contains(x)
             || n.all
             || (n.probe && smoke)
-            || n.named.iter().any(|s| s.split(':').next() == Some(spec))
+            || n.named
+                .iter()
+                .any(|s| s == unit || s.split(':').next() == Some(spec) && !s.contains(':'))
     })
 }
 
 impl Analysis for Model {
     fn id(&self) -> &'static str {
-        "graph-1"
+        self.id
     }
 
     fn units(&self) -> &[String] {
@@ -1201,7 +1308,11 @@ pub mod testkit {
         }
 
         pub fn model(&self) -> Model {
-            Model::build(&self.project().unwrap()).unwrap()
+            Model::build(&self.project().unwrap(), false).unwrap()
+        }
+
+        pub fn test_model(&self) -> Model {
+            Model::build(&self.project().unwrap(), true).unwrap()
         }
     }
 }
@@ -1585,6 +1696,77 @@ mod tests {
         f.write(controller, &text("1"));
         let got = stale_after(&f, |f| f.write(controller, &text("2")));
         assert_eq!(got, stale(&[(BODY, &["route:/api/body/weigh-ins"])]));
+    }
+
+    /// The tests whose key changes with an edit, in per-test mode.
+    fn stale_tests_after(fixture: &Fixture, edit: impl FnOnce(&Fixture)) -> Vec<String> {
+        let before = fixture.test_model();
+        edit(fixture);
+        let after = fixture.test_model();
+        after
+            .units()
+            .iter()
+            .filter(|u| before.parts.get(*u) != after.parts.get(*u))
+            .cloned()
+            .collect()
+    }
+
+    const TWO_TESTS: &str = "import { signIn, openPlan } from '../fixtures';\ntest.beforeEach(async () => { await signIn(p); });\ntest('opens', async () => {\n  await openPlan(p);\n});\ntest('stays', async () => {\n  await p.wait();\n});\n";
+
+    #[test]
+    fn per_test_a_unit_is_a_test_keyed_on_its_body_hooks_and_what_it_calls() {
+        let f = Fixture::new();
+        f.write("pw/tests/shell.spec.ts", TWO_TESTS);
+        let model = f.test_model();
+        assert!(model.units().contains(&"tests/shell.spec.ts:3".to_string()));
+        assert!(model.units().contains(&"tests/shell.spec.ts:6".to_string()));
+        // Its own body.
+        let got = stale_tests_after(&f, |f| {
+            f.write(
+                "pw/tests/shell.spec.ts",
+                &TWO_TESTS.replace("p.wait()", "p.wait(1)"),
+            )
+        });
+        assert_eq!(got, ["tests/shell.spec.ts:6"]);
+        // A hook, or anything else outside the tests: every test of the spec.
+        let got = stale_tests_after(&f, |f| {
+            f.write(
+                "pw/tests/shell.spec.ts",
+                &TWO_TESTS.replace("signIn(p)", "signIn(p, 1)"),
+            )
+        });
+        assert_eq!(got, ["tests/shell.spec.ts:3", "tests/shell.spec.ts:6"]);
+        // A helper only the first test calls, and the node of the endpoint it names.
+        let got = stale_tests_after(&f, |f| {
+            f.write(
+                "pw/fixtures.ts",
+                "export async function signIn(p) { await p.post('/api/auth/login'); }\nexport async function openPlan(p) { await p.goto('/api/plans/{id}', 1); }\n",
+            )
+        });
+        assert_eq!(got, ["tests/plan.spec.ts:2", "tests/shell.spec.ts:3"]);
+        let got = stale_tests_after(&f, |f| {
+            f.write(
+                "be/src/app/src/main/kotlin/plan/PlanController.kt",
+                "class PlanController { fun two() {} }\n",
+            )
+        });
+        assert_eq!(got, ["tests/plan.spec.ts:2", "tests/shell.spec.ts:3"]);
+        // A helper every test runs (plumbing): every test importing it.
+        let got = stale_tests_after(&f, |f| {
+            f.write(
+                "pw/fixtures.ts",
+                "export async function signIn(p) { await p.post('/api/auth/login', 1); }\nexport async function openPlan(p) { await p.goto('/api/plans/{id}'); }\n",
+            )
+        });
+        assert_eq!(
+            got,
+            [
+                "tests/body.spec.ts:2",
+                "tests/plan.spec.ts:2",
+                "tests/shell.spec.ts:3",
+                "tests/shell.spec.ts:6"
+            ]
+        );
     }
 
     #[test]

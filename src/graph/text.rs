@@ -270,6 +270,76 @@ pub fn helper_defs(t: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// A test of a spec: the line of its `test(` call (1-based), and the byte range from the start
+/// of that line to the end of its callback body.
+#[derive(Debug, PartialEq)]
+pub struct SpecTest {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The `{` opening the callback body of a `test(...)` or hook call starting at `at`.
+fn callback_open(t: &str, at: usize) -> usize {
+    static ARROW: LazyLock<Regex> = LazyLock::new(|| re(r"=>\s*\{"));
+    match ARROW.find(&t[at..]) {
+        Some(m) => at + m.end() - 1,
+        None => t[at..].find('{').map_or(t.len(), |i| at + i),
+    }
+}
+
+/// The tests of a spec: every line calling `test(`, `test.only(`, `test.skip(`, `test.fixme(` or
+/// `test.fail(` with a literal title, or the same on a name bound to `test` (`import { test as
+/// base }`, `const test = base.extend(...)`). `None` when a test's title is not a literal
+/// (`test(id, ...)` in a loop): such a spec cannot be split.
+pub fn spec_tests(t: &str) -> Option<Vec<SpecTest>> {
+    static ALIAS: LazyLock<Regex> =
+        LazyLock::new(|| re(r"\btest as (\w+)|\b(\w+)\s*=\s*\w+\.extend\b"));
+    let mut names = vec!["test".to_string()];
+    for c in ALIAS.captures_iter(t) {
+        names.push(c.get(1).or(c.get(2)).unwrap().as_str().to_string());
+    }
+    let call = re(&format!(
+        r"(?m)^[ \t]*(?:{})(?:\.(?:only|skip|fixme|fail))?\(\s*(\S)",
+        names.join("|")
+    ));
+    let mut out = Vec::new();
+    for c in call.captures_iter(t) {
+        if !matches!(&c[1], "'" | "\"" | "`") {
+            return None;
+        }
+        let m = c.get(0).unwrap();
+        out.push(m);
+    }
+    Some(
+        out.into_iter()
+            .map(|m| {
+                let end = (block_end(t.as_bytes(), callback_open(t, m.start()), b'{', b'}') + 1)
+                    .min(t.len());
+                SpecTest {
+                    line: t[..m.start()].matches('\n').count() + 1,
+                    start: m.start(),
+                    end,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// A spec's hooks (`test.beforeEach(...)` and the like), each up to the end of its callback.
+pub fn hooks(t: &str) -> String {
+    static HOOK: LazyLock<Regex> =
+        LazyLock::new(|| re(r"\b\w+\.(?:beforeEach|beforeAll|afterEach|afterAll)\("));
+    HOOK.find_iter(t)
+        .map(|m| {
+            let end =
+                (block_end(t.as_bytes(), callback_open(t, m.start()), b'{', b'}') + 1).min(t.len());
+            slice(t, m.start(), end)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// `t[from..to]`, clamped to the text and to character boundaries.
 fn slice(t: &str, from: usize, to: usize) -> String {
     let mut to = to.min(t.len());
@@ -411,6 +481,30 @@ pub fn kotlin_declarations(text: &str) -> Vec<(Option<String>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tests_are_the_test_calls_with_their_callback_bodies() {
+        let t = "import x from './x';\ntest.describe('d', () => {\n  test.beforeEach(async () => { a(); });\n  test('a', async ({ page }) => {\n    one();\n  });\n  test.skip(`b`, async () => { two(); });\n});\n";
+        let found: Vec<(usize, &str)> = spec_tests(t)
+            .unwrap()
+            .iter()
+            .map(|x| (x.line, &t[x.start..x.end]))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (4, "  test('a', async ({ page }) => {\n    one();\n  }"),
+                (7, "  test.skip(`b`, async () => { two(); }"),
+            ]
+        );
+        assert_eq!(hooks(t), "test.beforeEach(async () => { a(); }");
+        // A name bound to `test` declares tests too; a title that is not a literal cannot be
+        // told apart.
+        let t = "import { test as base } from '../fixtures';\nbase('a', async () => {});\n";
+        assert_eq!(spec_tests(t).unwrap().len(), 1);
+        let t = "for (const id of IDS) {\n  test(id, async () => {});\n}\n";
+        assert_eq!(spec_tests(t), None);
+    }
 
     fn same(a: &str, b: &str, name: &str) -> bool {
         normalized(name, a.as_bytes()) == normalized(name, b.as_bytes())

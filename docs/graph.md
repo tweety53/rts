@@ -7,7 +7,7 @@ rts graph run --root . --repo fe=gymie-frontend --repo be=gymie --repo adm=gymie
 
 A Playwright suite that tests code living in other checkouts. What each spec depends on comes
 from a hand-written graph in the Playwright checkout (`rts/graph.json`); nothing is learned by
-running. A unit is a spec file.
+running. A unit is a spec file, or, with `--per-test`, a test (see below).
 
 Options: `--root` (the Playwright checkout), `--graph` (the graph, relative to the root, default
 `rts/graph.json`), `--repo PREFIX=NAME|PATH` (a checkout the graph's globs name by prefix;
@@ -32,6 +32,25 @@ is not asked again until its key changes. `record --results` reads a JSON report
 
 Keys are content hashes over paths relative to each checkout, so a second worktree whose inputs
 have the same content skips the specs another worktree ran green, through the shared state file.
+
+## Per test
+
+With `--per-test` a unit is a test, `<spec>:<line>` (the line of its `test(` call), run as
+`playwright test <spec>:<line>` and recorded from the report's per-test line. Its key holds:
+
+- `spec`: the spec outside every test (imports, hooks, local helpers, describe heads) and the
+  test's own body; editing one test re-runs that test, editing anything else every test of it.
+  The spec's snapshots and mockups count for every test.
+- `helpers`: the imported helper files without the helper definitions the test does not reach
+  (a definition is reached when the test, a local helper it reaches, or another reached
+  definition names it); `plumbing` helpers and code outside any definition always count.
+- The graph's components from the spec's hand links and the links of the test's own facts (the
+  endpoints and tags in its body, the hooks and the helpers it reaches).
+
+Tests are the lines calling `test(`, `test.only(`, `test.skip(`, `test.fixme(` or `test.fail(`
+with a literal title, or the same on a name bound to `test` (`import { test as base }`,
+`const test = base.extend(...)`). A spec with a test whose title is not a literal (`test(id,
+...)` in a loop) stays one unit. Results are kept apart from spec-file results (`graph-test-1`).
 
 ## What the stack reads from the graph
 
@@ -133,7 +152,8 @@ The stack keeps a remembered green result per spec under a key made of content, 
 
 - Nothing is diffed and no base is needed: a spec runs when its key has no green result, in any
   worktree. Going back to an earlier state selects nothing.
-- The unit is a spec file; the script can also select single tests.
+- The unit is a spec file, or with `--per-test` a test; the script lists tests the same way but
+  misses tests declared through a renamed `test` (`base(...)`) or with a computed title.
 - The smoke tail is not appended to every run: a shell or gateway change re-runs the smoke specs
   (`@smoke` tests and the `api/` suite, without the script's first test per screen); a change to
   nothing selects nothing.
@@ -170,7 +190,6 @@ Use it with `--graph` until the suite's graph carries the same lines.
   backend changes, because hub names such as `toResponse` resolve to dozens of functions.
 - The running stack is not checked: results describe the checkouts, and are only true when the
   services under test were built from them.
-- Per-test selection would need a unit per test (`<spec>:<line>`, run with `playwright test
-  <spec>:<line>`) with a key from the test's own facts (its body, hooks and the helpers it
-  calls) instead of the whole spec's; the report already carries each test's line.
+- Per test, a helper reached only by being passed as a value without its name appearing in the
+  test's reach is not seen; a hand link of a spec counts for each of its tests.
 - Data the tests share in the database is not an input.

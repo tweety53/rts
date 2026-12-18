@@ -61,7 +61,7 @@ fn endpoint(path: &str) -> String {
 
 /// The bodies of every helper the text calls, followed through the helpers they call. A local
 /// helper is also reached when passed by name (`{ run: step }`).
-fn reach(
+pub fn reach(
     text: &str,
     local: &BTreeMap<String, String>,
     shared: &BTreeMap<String, String>,
