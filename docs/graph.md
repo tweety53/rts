@@ -122,6 +122,12 @@ Some files are split before ownership:
 - A Kotlin file with declarations owned apart: each such declaration to its own node, the rest
   of the file to the file's owners.
 
+- Frontend main Kotlin owned by feature nodes is split into its top-level declarations. A spec
+  reaching the node only through `deps` gets a declaration when the code of the nodes it links
+  can run it: their declarations, the top-level declarations those name where Kotlin lets them
+  (same package, or imported), and the implementations of the types they name, followed. The
+  part above every declaration, and any spec reaching the node another way, counts in full.
+
 Gateway and settings edits therefore never select every spec by themselves.
 
 Comments and layout are not part of any hash: Kotlin, Java and TypeScript are hashed as a token
