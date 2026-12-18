@@ -100,6 +100,9 @@ Gateway and settings edits therefore never select every spec by themselves.
 Comments and layout are not part of any hash: Kotlin, Java and TypeScript are hashed as a token
 stream (a comment that starts a line dropped, a line break kept only where a statement could end
 on it), SQL and YAML without comment and blank lines.
+A private or internal constant with a plain value that nothing in the frontend's or backend's
+main sources reads (`private val GAP = 24.dp` whose name occurs nowhere else) is left out too,
+as the script drops an added one; once something reads it, it counts again.
 
 ## The lint
 
@@ -133,7 +136,6 @@ The stack keeps a remembered green result per spec under a key made of content, 
   from the current code, not from a diff.
 - A helper change re-runs every spec importing the helper file; the script narrows it to the
   tests calling the changed function.
-- An added private constant nothing reads changes the key; the script ignores it.
 
 ## The gymie graph with every file owned
 

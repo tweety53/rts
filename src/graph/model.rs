@@ -14,6 +14,7 @@
 //! to the nodes reading its key, gateway code to the smoke specs. A file no node owns goes into
 //! every spec's key.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
@@ -251,6 +252,9 @@ pub struct Project {
     /// The backend's member functions, and the frontend's API methods.
     funs: Vec<Fun>,
     api: Vec<ApiMethod>,
+    /// How often each identifier occurs across the frontend's and the backend's sources.
+    fe_words: HashMap<String, usize>,
+    be_words: HashMap<String, usize>,
 }
 
 impl Project {
@@ -337,6 +341,8 @@ impl Project {
             helper_defs,
             funs: routes::functions(&be_texts),
             api: routes::api_methods(&fe_texts),
+            fe_words: word_counts(&fe_texts),
+            be_words: word_counts(&be_texts),
             be_texts,
             fe_texts,
         })
@@ -418,6 +424,50 @@ impl Project {
     }
 }
 
+fn word_counts(texts: &BTreeMap<String, String>) -> HashMap<String, usize> {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| re(r"\w+"));
+    let mut out = HashMap::new();
+    for text in texts.values() {
+        for w in WORD.find_iter(text) {
+            *out.entry(w.as_str().to_string()).or_insert(0) += 1;
+        }
+    }
+    out
+}
+
+/// A Kotlin source without the private or internal constants nothing reads, as `rts-select.mjs`
+/// drops an added one: such a line is no input of anything. Only for sources whose readers are
+/// all counted (the frontend's and the backend's main sources).
+fn without_unread_constants<'a>(
+    project: &Project,
+    prefix: &str,
+    rel: &str,
+    content: &'a [u8],
+) -> Cow<'a, [u8]> {
+    static CONSTANT: LazyLock<Regex> = LazyLock::new(|| {
+        re(r#"^\s*(?:private|internal)\s+(?:const\s+)?val\s+(\w+)\s*=\s*[\w."]+\s*$"#)
+    });
+    let (texts, words) = match prefix {
+        "fe" => (&project.fe_texts, &project.fe_words),
+        "be" => (&project.be_texts, &project.be_words),
+        _ => return Cow::Borrowed(content),
+    };
+    if !rel.ends_with(".kt") || !texts.contains_key(rel) {
+        return Cow::Borrowed(content);
+    }
+    let text = String::from_utf8_lossy(content);
+    let unread = |l: &str| {
+        CONSTANT
+            .captures(l)
+            .is_some_and(|c| words.get(&c[1]).copied() == Some(1))
+    };
+    if !text.lines().any(unread) {
+        return Cow::Borrowed(content);
+    }
+    let kept: Vec<&str> = text.split('\n').filter(|l| !unread(l)).collect();
+    Cow::Owned(kept.join("\n").into_bytes())
+}
+
 fn texts(checkout: &Checkout, keep: impl Fn(&str) -> bool) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for f in checkout.files.iter().filter(|f| keep(f)) {
@@ -454,6 +504,7 @@ fn split_file(project: &Project, prefix: &str, rel: &str, content: &[u8]) -> Vec
     if !owners.is_empty() && owners.iter().all(|o| graph.nodes[*o].inert) {
         return Vec::new();
     }
+    let content = &*without_unread_constants(project, prefix, rel, content);
     let hash = |bytes: &[u8]| of_bytes(&text::normalized(rel, bytes));
     let text = || String::from_utf8_lossy(content).into_owned();
     if prefix == "be" {
@@ -1234,6 +1285,35 @@ mod tests {
             );
         });
         assert_eq!(got, stale(&[]));
+    }
+
+    #[test]
+    fn an_added_constant_nothing_reads_changes_no_key() {
+        let f = Fixture::new();
+        let screen = "fe/shared/src/ui/plan/PlanScreen.kt";
+        let got = stale_after(&f, |f| {
+            f.write(
+                screen,
+                "fun PlanScreen() { Modifier.testTag(\"plan_title\") }\n\nprivate val UNUSED_GAP = 24.dp\ninternal const val UNUSED_N = 0\n",
+            )
+        });
+        assert_eq!(got, stale(&[]));
+        // Once something reads it, it counts, and so does the reader.
+        let got = stale_after(&f, |f| {
+            f.write(
+                screen,
+                "fun PlanScreen() { Modifier.testTag(\"plan_title\").padding(UNUSED_GAP) }\n\nprivate val UNUSED_GAP = 24.dp\ninternal const val UNUSED_N = 0\n",
+            )
+        });
+        assert_eq!(got, stale(&[(PLAN, &["scr:plan"])]));
+        // A constant read from another file counts in its own file too.
+        let got = stale_after(&f, |f| {
+            f.write(
+                "fe/shared/src/ui/body/BodyScreen.kt",
+                "fun BodyScreen() { Modifier.testTag(\"body_row_$i\") }\nfun n() = UNUSED_N\n",
+            )
+        });
+        assert_eq!(got, stale(&[(BODY, &["scr:body"]), (PLAN, &["scr:plan"])]));
     }
 
     #[test]
