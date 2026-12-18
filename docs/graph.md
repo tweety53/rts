@@ -122,12 +122,6 @@ Some files are split before ownership:
 - A Kotlin file with declarations owned apart: each such declaration to its own node, the rest
   of the file to the file's owners.
 
-- Frontend main Kotlin owned by feature nodes is split into its top-level declarations. A spec
-  reaching the node only through `deps` gets a declaration when the code of the nodes it links
-  can run it: their declarations, the top-level declarations those name where Kotlin lets them
-  (same package, or imported), and the implementations of the types they name, followed. The
-  part above every declaration, and any spec reaching the node another way, counts in full.
-
 Gateway and settings edits therefore never select every spec by themselves.
 
 Comments and layout are not part of any hash: Kotlin, Java and TypeScript are hashed as a token
@@ -194,6 +188,10 @@ Use it with `--graph` until the suite's graph carries the same lines.
   same name off a route, but a common method name inside one package can still pick a wrong
   route. A deeper name-matched call graph was tried and dropped: it picked more specs on most
   backend changes, because hub names such as `toResponse` resolve to dozens of functions.
+- Frontend Kotlin counts per file. Keying it by the top-level declarations the driven screens
+  can run, found by name from source, was tried and dropped: by name, the code a spec drives
+  reaches about 92% of the frontend's declarations even within Kotlin's import rules, so it
+  selected the same specs as file keys and made `analyze` slower.
 - The running stack is not checked: results describe the checkouts, and are only true when the
   services under test were built from them.
 - Per test, a helper reached only by being passed as a value without its name appearing in the

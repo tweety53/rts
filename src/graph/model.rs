@@ -15,7 +15,7 @@
 //! every spec's key.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -261,7 +261,6 @@ pub struct Project {
     helper_defs: BTreeMap<String, String>,
     /// The backend's member functions, and the frontend's API methods.
     code: Code,
-    front: FrontCode,
     api: Vec<ApiMethod>,
     /// How often each identifier occurs across the frontend's and the backend's sources.
     fe_words: HashMap<String, usize>,
@@ -351,7 +350,6 @@ impl Project {
             tags,
             helper_defs,
             code: Code::new(&be_texts),
-            front: FrontCode::new(&fe_texts),
             api: routes::api_methods(&fe_texts),
             fe_words: word_counts(&fe_texts),
             be_words: word_counts(&be_texts),
@@ -538,10 +536,6 @@ enum Target {
     /// A backend route (`{}` one segment): the specs naming it, and those reaching a screen whose
     /// API method calls it.
     Route(String),
-    /// A top-level declaration of frontend Kotlin owned by a feature node: node and name. It
-    /// reaches the specs that reach the node through their links only when the code they drive
-    /// names it (see [FrontCode]).
-    Decl(String, String),
     /// The specs carrying `@smoke` tests: what `rts-select.mjs` answers with its smoke tail.
     Smoke,
     /// A migration naming no table or one no node owns: every spec.
@@ -622,136 +616,11 @@ fn split_file(project: &Project, prefix: &str, rel: &str, content: &[u8]) -> Vec
         }
         return out;
     }
-    let plain = |o: &&str| {
-        let n = &graph.nodes[*o];
-        !n.probe && !n.all && !n.inert
-    };
-    if prefix == "fe"
-        && rel.ends_with(".kt")
-        && project.fe_texts.contains_key(rel)
-        && !owners.is_empty()
-        && owners.iter().all(plain)
-    {
-        let mut out = Vec::new();
-        for (name, lines) in text::kotlin_declarations(&text()) {
-            let digest = Digest::new()
-                .field(name.as_deref().unwrap_or(""))
-                .field(&of_bytes(&text::normalized(rel, lines.as_bytes())))
-                .finish();
-            for o in &owners {
-                let target = match &name {
-                    Some(n) => Target::Decl(o.to_string(), n.clone()),
-                    None => Target::Node(o.to_string()),
-                };
-                out.push((target, digest.clone()));
-            }
-        }
-        return out;
-    }
     let digest = hash(content);
     file_targets(graph, &owners)
         .into_iter()
         .map(|t| (t, digest.clone()))
         .collect()
-}
-
-/// The frontend's top-level Kotlin declarations and the names each uses, to tell which ones the
-/// screens a spec drives can run.
-pub struct FrontCode {
-    /// File, name, and the identifiers its text uses.
-    decls: Vec<(String, String, HashSet<String>)>,
-    /// Each file's package, and the names (`a.b.Name`) and packages (`a.b.*`) it imports.
-    package: HashMap<String, String>,
-    imports: HashMap<String, HashSet<String>>,
-    by_name: HashMap<String, Vec<usize>>,
-    /// Supertype name -> the declarations extending or implementing it.
-    implementers: HashMap<String, Vec<usize>>,
-}
-
-impl FrontCode {
-    fn new(fe_texts: &BTreeMap<String, String>) -> FrontCode {
-        static WORD: LazyLock<Regex> = LazyLock::new(|| re(r"\w+"));
-        static HEAD: LazyLock<Regex> = LazyLock::new(|| {
-            re(r"\b(?:class|object|interface)\s+\w+(?:<[^>]*>)?(?:\s*\([^)]*\))?\s*:\s*([^{\n]+)")
-        });
-        static PACKAGE: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^package\s+([\w.]+)"));
-        static IMPORT: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^import\s+([\w.]+(?:\.\*)?)"));
-        let mut package = HashMap::new();
-        let mut imports = HashMap::new();
-        let mut decls = Vec::new();
-        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut implementers: HashMap<String, Vec<usize>> = HashMap::new();
-        for (file, text) in fe_texts.iter().filter(|(f, _)| f.ends_with(".kt")) {
-            let p = PACKAGE
-                .captures(text)
-                .map_or("", |c| c.get(1).unwrap().as_str());
-            package.insert(file.clone(), p.to_string());
-            imports.insert(
-                file.clone(),
-                IMPORT
-                    .captures_iter(text)
-                    .map(|c| c[1].to_string())
-                    .collect(),
-            );
-            for (name, lines) in text::kotlin_declarations(text) {
-                let Some(name) = name else { continue };
-                let i = decls.len();
-                by_name.entry(name.clone()).or_default().push(i);
-                for c in HEAD.captures_iter(&lines) {
-                    for w in WORD.find_iter(&c[1]) {
-                        implementers
-                            .entry(w.as_str().to_string())
-                            .or_default()
-                            .push(i);
-                    }
-                }
-                let words = WORD
-                    .find_iter(&lines)
-                    .map(|m| m.as_str().to_string())
-                    .collect();
-                decls.push((file.clone(), name, words));
-            }
-        }
-        FrontCode {
-            decls,
-            package,
-            imports,
-            by_name,
-            implementers,
-        }
-    }
-
-    /// Whether code in `from` can name top-level declaration `to`: same file or package, or an
-    /// import of it or of its package.
-    fn sees(&self, from: usize, to: usize) -> bool {
-        let (f, t) = (&self.decls[from].0, &self.decls[to].0);
-        let p = &self.package[t];
-        f == t
-            || self.package[f] == *p
-            || self.imports[f].contains(&format!("{p}.{}", self.decls[to].1))
-            || self.imports[f].contains(&format!("{p}.*"))
-    }
-
-    /// The names of the declarations code in these files can run: every declaration of the
-    /// files, the top-level declarations those name where they can see them (Kotlin needs an
-    /// import for any other package), and the implementations of the types they name, followed.
-    fn reached(&self, files: &BTreeSet<&str>) -> HashSet<String> {
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<usize> = (0..self.decls.len())
-            .filter(|i| files.contains(self.decls[*i].0.as_str()))
-            .collect();
-        while let Some(i) = stack.pop() {
-            if !seen.insert(i) {
-                continue;
-            }
-            for w in &self.decls[i].2 {
-                let named = self.by_name.get(w).into_iter().flatten();
-                stack.extend(named.filter(|j| self.sees(i, **j)));
-                stack.extend(self.implementers.get(w).into_iter().flatten());
-            }
-        }
-        seen.into_iter().map(|i| self.decls[i].1.clone()).collect()
-    }
 }
 
 /// Backend Kotlin owned by feature nodes, piece by piece: a piece whose routes resolve goes to
@@ -1177,15 +1046,6 @@ impl Model {
             }
         }
         let mut parts = HashMap::new();
-        // The frontend Kotlin each node owns, and, per set of links, the declarations the code
-        // of the linked nodes can run.
-        let mut front_files: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for f in project.fe_texts.keys() {
-            for o in graph.owners_of(&format!("fe:{f}")) {
-                front_files.entry(o).or_default().insert(f.as_str());
-            }
-        }
-        let mut reached_by: HashMap<BTreeSet<&str>, HashSet<String>> = HashMap::new();
         for (spec, unit) in &all_units {
             let spec_facts = &unit.facts;
             let mut links = project.hand_links(spec);
@@ -1198,27 +1058,14 @@ impl Model {
                 |n: &str| links.contains(n) || (closure.contains(n) && !n.starts_with("scr:"));
             // The smoke tail of `rts-select.mjs`: the specs with `@smoke` tests, and the API suite.
             let smoke = spec.starts_with("api/") || project.spec_text(spec).contains("@smoke");
-            let reached = reached_by.entry(links.clone()).or_insert_with(|| {
-                let files = links
-                    .iter()
-                    .flat_map(|l| front_files.get(l).into_iter().flatten().copied())
-                    .collect();
-                project.front.reached(&files)
-            });
             let mut c = Components::from([
                 ("spec", unit.spec.clone()),
                 ("helpers", unit.helpers.clone()),
                 ("config", config.clone()),
             ]);
-            let mut nodes: BTreeMap<&'static str, Digest> = BTreeMap::new();
             for (target, hash) in &pieces {
                 let reaches = match target {
                     Target::Node(id) => affects(graph, id, &unit.id, &closure, smoke),
-                    // Through `deps`, only what the driven code names; any other way, all of it.
-                    Target::Decl(id, n) => {
-                        affects(graph, id, &unit.id, &closure, smoke)
-                            && (!closure.contains(id.as_str()) || reached.contains(n))
-                    }
                     Target::Route(r) => {
                         let (pattern, nodes) = &route_reach[r.as_str()];
                         spec_facts.endpoints.iter().any(|e| pattern.is_match(e))
@@ -1229,24 +1076,15 @@ impl Model {
                 };
                 if reaches {
                     let component = match target {
-                        Target::Node(id) | Target::Decl(id, _) => name(id),
+                        Target::Node(id) => name(id),
                         Target::Route(r) => name(&format!("route:{r}")),
                         Target::Smoke => "smoke",
                         Target::Migrations => "migrations",
                         Target::Unowned => "unowned",
                     };
-                    let label = match target {
-                        Target::Decl(_, n) => n.as_str(),
-                        _ => "",
-                    };
-                    nodes
-                        .entry(component)
-                        .or_insert_with(Digest::new)
-                        .field(label)
-                        .field(hash);
+                    c.insert(component, hash.clone());
                 }
             }
-            c.extend(nodes.into_iter().map(|(n, d)| (n, d.finish())));
             facts.insert(
                 unit.id.clone(),
                 json!({
@@ -1928,56 +1766,6 @@ mod tests {
                 "tests/shell.spec.ts:3",
                 "tests/shell.spec.ts:6"
             ]
-        );
-    }
-
-    #[test]
-    fn frontend_kotlin_counts_by_the_declarations_a_spec_reaches() {
-        let f = Fixture::new();
-        // A kit the plan screen depends on; the plan screen calls one of its parts, and a port
-        // whose implementation lives apart.
-        f.write(
-            "pw/rts/graph.json",
-            &testkit::GRAPH
-                .replace(r#""deps": ["ep:plan"]"#, r#""deps": ["ep:plan", "c:kit"]"#)
-                .replace(
-                    r#""harness": {},"#,
-                    r#""harness": {}, "c:kit": {"files": ["fe:shared/src/kit/**"]},"#,
-                ),
-        );
-        f.write(
-            "fe/shared/src/ui/plan/PlanScreen.kt",
-            "import kit.KitA\nimport kit.Port\n\nfun PlanScreen(p: Port) { Modifier.testTag(\"plan_title\"); KitA() }\n",
-        );
-        let kit = "package kit\n\nfun KitA() = 1\n\nfun KitB() = 2\n\ninterface Port\n";
-        let adapter = "package kit\n\nclass Adapter : Port {\n    val x = 1\n}\n";
-        f.write("fe/shared/src/kit/Kit.kt", kit);
-        f.write("fe/shared/src/kit/Adapter.kt", adapter);
-        let edit = |path: &str, text: String| stale_after(&f, |f| f.write(path, &text));
-        // A part nothing it drives calls: no spec.
-        assert_eq!(
-            edit("fe/shared/src/kit/Kit.kt", kit.replace("= 2", "= 3")),
-            stale(&[])
-        );
-        // A part its screen calls, the implementation of a type it names, the file's head.
-        let plan = stale(&[(PLAN, &["c:kit"])]);
-        assert_eq!(
-            edit("fe/shared/src/kit/Kit.kt", kit.replace("= 1", "= 3")),
-            plan
-        );
-        assert_eq!(
-            edit(
-                "fe/shared/src/kit/Adapter.kt",
-                adapter.replace("= 1", "= 3")
-            ),
-            plan
-        );
-        assert_eq!(
-            edit(
-                "fe/shared/src/kit/Kit.kt",
-                kit.replace("package kit", "package kit\nimport a.B")
-            ),
-            plan
         );
     }
 
