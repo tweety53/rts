@@ -526,7 +526,7 @@
         "$B/workout/**/UserWorkoutCandidates*.kt",
         "$B/workout/**/GroupSessionWorkoutLookup.kt"
       ],
-      "deps": ["ep:workouts", "ep:access"]
+      "deps": ["ep:workouts"], "uses": ["ep:access"]
     },
     "ctx:workout": {
       "files": ["$B/workout/**"],
@@ -702,7 +702,7 @@
         "$B/groupsession/**/WeekGroupSessionSourceAdapter.kt",
         "$B/workout/core/ports/cardio/WeekCardioSource.kt"
       ],
-      "deps": ["ep:workouts", "ep:week-owners"]
+      "deps": ["ep:workouts"], "uses": ["ep:week-owners"]
     },
     "ep:week-owners": {
       "paths": ["/api/week/owners"],
@@ -711,7 +711,7 @@
         "$B/workout/**/WeekShownOwner*.kt",
         "$B/profile/**/WeekOwnerDirectoryAdapter.kt"
       ],
-      "deps": ["ep:access"],
+      "uses": ["ep:access"],
       "tables": ["week_owner", "shown_owner", "week_hidden_friend"]
     },
     "ep:exercises": {
@@ -805,7 +805,7 @@
         "$B/profile/core/domain/profile/specification/**",
         "$B/profile/core/domain/friendship/ViewerState.kt"
       ],
-      "deps": ["ep:profile-me", "ep:access"]
+      "deps": ["ep:profile-me"], "uses": ["ep:access"]
     },
     "ep:slug": {
       "paths": ["/api/profile/me/slug", "/api/profile/slug-available"],
@@ -844,7 +844,7 @@
         "$B/common/domain/access/**",
         "$B/profile/**/ParticipantDirectoryAdapter.kt"
       ],
-      "deps": ["ep:friends"],
+      "uses": ["ep:friends"],
       "tables": ["access_grant", "full_access_grant"]
     },
     "ep:switch": {
@@ -856,12 +856,12 @@
         "$B/auth/**/switch/**",
         "$B/profile/**/SwitchGrantProbeAdapter.kt"
       ],
-      "deps": ["ep:access"]
+      "uses": ["ep:access"]
     },
     "ep:group-sessions": {
       "paths": ["/api/group-sessions", "/api/group-sessions/**"],
       "files": ["$B/groupsession/**"],
-      "deps": ["ep:workouts", "ep:access"],
+      "deps": ["ep:workouts"], "uses": ["ep:access"],
       "tables": ["group_session", "group_session_participant"]
     },
     "probe:be-shell": {
@@ -995,7 +995,7 @@
         "$B/groupsession/**/standing/**",
         "$B/groupsession/**/Standing*.kt"
       ],
-      "deps": ["ep:group-sessions", "ep:friends", "ep:access"],
+      "deps": ["ep:group-sessions"], "uses": ["ep:friends", "ep:access"],
       "tables": ["standing_*"]
     },
     "ep:notifications": {

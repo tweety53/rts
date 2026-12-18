@@ -39,6 +39,8 @@ have the same content skips the specs another worktree ran green, through the sh
   prefix comes from `vars`; `glob#Decl` owns one top-level Kotlin declaration of a file),
   `deps`, `deps_rev`, `touches`, `paths` (endpoint routes, `{}` one segment), `tables`
   (migration tables, globs) and the flags `probe`, `all`, `inert`, `named` (a spec list).
+  `uses` (this stack only; `rts-select.mjs` ignores it) is a `deps` edge followed one step: a
+  node reached over `deps` brings what it `uses`, but not what that uses or depends on in turn.
 - `specs`: every spec file and the nodes it links to by hand.
 - `plumbing`: helpers every spec runs (sign-in, waits); a spec's facts do not follow them.
 - `springKeys`: backend setting keys (regular expressions) and the node they go to;
@@ -152,7 +154,10 @@ the wasm lock files and the Compose stability config, which change what is built
 build nodes (`all:be-runtime`, `probe:fe-shell`). It also links `tests/cardio.spec.ts` and
 `fidelity/cardio.spec.ts`, which drive the cardio log sheet (`cardio_log_*` tags), to
 `scr:cardio-log`, which no spec reached: its tags are built at run time, so the derived tag
-links miss it. Use it with `--graph` until the suite's graph carries the same lines.
+links miss it. Its endpoint nodes reach `ep:access`, `ep:friends` and `ep:week-owners` over
+`uses` instead of `deps`, so a Home spec (`scr:home` -> `ep:week`) still reaches
+`ep:week-owners` but no longer the access and friends code behind it.
+Use it with `--graph` until the suite's graph carries the same lines.
 
 ## Limits
 

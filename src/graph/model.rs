@@ -68,6 +68,9 @@ pub struct Checkout {
 pub struct Node {
     files: Vec<String>,
     pub deps: Vec<String>,
+    /// Like `deps`, but followed one step only: what a node reached over `deps` uses is reached,
+    /// what that uses in turn is not.
+    pub uses: Vec<String>,
     deps_rev: Vec<String>,
     touches: Vec<String>,
     pub paths: Vec<String>,
@@ -208,7 +211,7 @@ impl Graph {
             .collect()
     }
 
-    /// Nodes reachable from these over `deps`.
+    /// Nodes reachable from these over `deps`, and what those reach over one `uses` edge.
     pub fn closure<'a>(&'a self, start: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
         let mut seen = BTreeSet::new();
         let mut stack: Vec<&str> = start.into_iter().collect();
@@ -220,6 +223,13 @@ impl Graph {
                 stack.extend(node.deps.iter().map(String::as_str));
             }
         }
+        let used: Vec<&str> = seen
+            .iter()
+            .flat_map(|id| &self.nodes[*id].uses)
+            .filter_map(|u| self.nodes.get_key_value(u.as_str()))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        seen.extend(used);
         seen
     }
 
@@ -1232,6 +1242,25 @@ mod tests {
             .iter()
             .map(|(u, why)| (u.to_string(), why.iter().map(|w| w.to_string()).collect()))
             .collect()
+    }
+
+    #[test]
+    fn a_uses_edge_is_followed_one_step_from_what_deps_reach() {
+        let graph = Graph::parse(
+            r#"{"nodes": {
+                "scr:home": {"deps": ["ep:week"]},
+                "ep:week": {"uses": ["ep:owners"]},
+                "ep:owners": {"uses": ["ep:access"], "deps": ["ep:x"]},
+                "ep:access": {"uses": ["ep:friends"]},
+                "ep:friends": {},
+                "ep:x": {}
+            }}"#,
+        )
+        .unwrap();
+        let closure: Vec<&str> = graph.closure(["scr:home"]).into_iter().collect();
+        assert_eq!(closure, ["ep:owners", "ep:week", "scr:home"]);
+        let closure: Vec<&str> = graph.closure(["ep:access"]).into_iter().collect();
+        assert_eq!(closure, ["ep:access", "ep:friends"]);
     }
 
     #[test]
