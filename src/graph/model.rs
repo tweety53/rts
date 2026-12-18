@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::facts::{self, Facts};
-use super::routes::{self, APP_KOTLIN, ApiMethod, CallGraph};
+use super::routes::{self, APP_KOTLIN, ApiMethod, Fun};
 use super::text::{self, glob, literal_len};
 use crate::hash::{Digest, of_bytes};
 use crate::stack::{Analysis, Components};
@@ -249,7 +249,7 @@ pub struct Project {
     /// Helper definitions of all helper files, by name.
     helper_defs: BTreeMap<String, String>,
     /// The backend's member functions, and the frontend's API methods.
-    calls: CallGraph,
+    funs: Vec<Fun>,
     api: Vec<ApiMethod>,
 }
 
@@ -335,7 +335,7 @@ impl Project {
             pw_texts,
             tags,
             helper_defs,
-            calls: CallGraph::new(&be_texts, &routes::functions(&be_texts)),
+            funs: routes::functions(&be_texts),
             api: routes::api_methods(&fe_texts),
             be_texts,
             fe_texts,
@@ -521,8 +521,8 @@ fn split_file(project: &Project, prefix: &str, rel: &str, content: &[u8]) -> Vec
         .collect()
 }
 
-/// Backend Kotlin owned by feature nodes, piece by piece: a piece some handler reaches goes to
-/// the routes of those handlers, any other to the file's owners.
+/// Backend Kotlin owned by feature nodes, piece by piece: a piece whose routes resolve goes to
+/// them, any other to the file's owners.
 fn by_route(project: &Project, rel: &str, owners: &[&str], text: &str) -> Vec<(Target, String)> {
     let mut out = Vec::new();
     for (name, lines) in routes::pieces(text) {
@@ -530,13 +530,8 @@ fn by_route(project: &Project, rel: &str, owners: &[&str], text: &str) -> Vec<(T
             .field(name.as_deref().unwrap_or(""))
             .field(&of_bytes(&text::normalized(rel, lines.as_bytes())))
             .finish();
-        let found = name
-            .map(|n| project.calls.routes(rel, &n))
-            .unwrap_or_default();
-        let targets = if found.is_empty() {
-            file_targets(&project.graph, owners)
-        } else {
-            found
+        let targets = match name.and_then(|n| routes::routes_for(&project.funs, rel, &n)) {
+            Some(found) => found
                 .into_iter()
                 .map(|r| {
                     if r == "@smoke" {
@@ -545,7 +540,8 @@ fn by_route(project: &Project, rel: &str, owners: &[&str], text: &str) -> Vec<(T
                         Target::Route(r)
                     }
                 })
-                .collect()
+                .collect(),
+            None => file_targets(&project.graph, owners),
         };
         out.extend(targets.into_iter().map(|t| (t, digest.clone())));
     }
