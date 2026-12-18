@@ -616,55 +616,11 @@ fn split_file(project: &Project, prefix: &str, rel: &str, content: &[u8]) -> Vec
         }
         return out;
     }
-    let plain = |o: &&str| {
-        let n = &graph.nodes[*o];
-        !n.probe && !n.all && !n.inert
-    };
-    if prefix == "fe"
-        && routes::API_IMPL.is_match(rel)
-        && !owners.is_empty()
-        && owners.iter().all(plain)
-    {
-        return by_api_route(project, rel, &owners, &text());
-    }
     let digest = hash(content);
     file_targets(graph, &owners)
         .into_iter()
         .map(|t| (t, digest.clone()))
         .collect()
-}
-
-/// A frontend API client, method by method: a method calling `api/...` paths goes to those
-/// routes, any other piece to the file's owners.
-fn by_api_route(
-    project: &Project,
-    rel: &str,
-    owners: &[&str],
-    text: &str,
-) -> Vec<(Target, String)> {
-    let mut out = Vec::new();
-    for (name, lines) in routes::pieces(text) {
-        let digest = Digest::new()
-            .field(name.as_deref().unwrap_or(""))
-            .field(&of_bytes(&text::normalized(rel, lines.as_bytes())))
-            .finish();
-        let paths: BTreeSet<&str> = project
-            .api
-            .iter()
-            .filter(|m| m.file == rel && Some(m.name.as_str()) == name.as_deref())
-            .map(|m| m.path.as_str())
-            .collect();
-        let targets = if paths.is_empty() {
-            file_targets(&project.graph, owners)
-        } else {
-            paths
-                .into_iter()
-                .map(|p| Target::Route(p.to_string()))
-                .collect()
-        };
-        out.extend(targets.into_iter().map(|t| (t, digest.clone())));
-    }
-    out
 }
 
 /// Backend Kotlin owned by feature nodes, piece by piece: a piece whose routes resolve goes to
@@ -1837,35 +1793,6 @@ mod tests {
         assert_eq!(
             some.parts["tests/plan.spec.ts:2"],
             all.parts["tests/plan.spec.ts:2"]
-        );
-    }
-
-    #[test]
-    fn a_frontend_api_method_reaches_the_specs_of_its_route() {
-        let f = Fixture::new();
-        f.write(
-            "pw/rts/graph.json",
-            &testkit::GRAPH.replace(
-                r#""fe-api:plan": {"files": ["fe:shared/src/api/PlanApi.kt"]"#,
-                r#""fe-api:plan": {"files": ["fe:shared/src/api/PlanApi*.kt"]"#,
-            ),
-        );
-        let api = "package api\n\nprivate const val PLANS = \"api/plans\"\n\nclass PlanApiImpl : PlanApi {\n    override suspend fun one(id: String) =\n        get(\"$PLANS/$id\")\n\n    override suspend fun all() =\n        get(PLANS)\n}\n";
-        f.write("fe/shared/src/api/PlanApiImpl.kt", api);
-        let edit = |text: String| {
-            f.write("fe/shared/src/api/PlanApiImpl.kt", api);
-            stale_after(&f, |f| f.write("fe/shared/src/api/PlanApiImpl.kt", &text))
-        };
-        // The plan spec opens `/api/plans/{id}`; nothing calls the list.
-        assert_eq!(
-            edit(api.replace("$PLANS/$id", "$PLANS/$id/x")),
-            stale(&[(PLAN, &["route:/api/plans/{}"])])
-        );
-        assert_eq!(edit(api.replace("get(PLANS)", "post(PLANS)")), stale(&[]));
-        // Outside a method: the node, as before.
-        assert_eq!(
-            edit(api.replace("package api", "package api\nimport x.Y")),
-            stale(&[(PLAN, &["fe-api:plan"])])
         );
     }
 

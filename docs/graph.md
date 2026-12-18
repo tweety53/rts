@@ -123,10 +123,6 @@ Some files are split before ownership:
 - A Kotlin file with declarations owned apart: each such declaration to its own node, the rest
   of the file to the file's owners.
 
-- A frontend API client (`*ApiImpl.kt`) owned by feature nodes is split by method: a method
-  calling `api/...` paths (literal, or built from a `const val` path) goes to those routes, any
-  other piece to the file's owners.
-
 Gateway and settings edits therefore never select every spec by themselves.
 
 Comments and layout are not part of any hash: Kotlin, Java and TypeScript are hashed as a token
@@ -201,6 +197,9 @@ Use it with `--graph` until the suite's graph carries the same lines.
   measured faults it changed no selection (the remaining width comes from node-level fallbacks
   and from which specs reach a route, not from name collisions), and following a private
   function through its file's callers picked one more spec for the week fault.
+- Keying a frontend API client method by the routes it calls was tried and dropped: the cardio
+  start method is called from the Home row state, which most specs drive, so the cardio client
+  fault picked 41 specs instead of the 26 that reach `ep:cardio`.
 - The running stack is not checked: results describe the checkouts, and are only true when the
   services under test were built from them.
 - Per test, a helper reached only by being passed as a value without its name appearing in the
