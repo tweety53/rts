@@ -44,6 +44,11 @@ pub struct Fun {
     pub route: Option<String>,
     /// The identifiers its text uses.
     words: HashSet<String>,
+    /// For a name it only calls on receivers of known type (`repo.save()` with `repo: Repo`):
+    /// those types. A name it uses any other way is not here.
+    typed: HashMap<String, HashSet<String>>,
+    /// A member function of a class, not an extension: callable only on its class's instances.
+    member: bool,
 }
 
 fn words(text: &str) -> HashSet<String> {
@@ -59,6 +64,9 @@ pub struct Code {
     files: HashMap<String, usize>,
     /// For each file, the files whose declarations it can name: see [visibility].
     sees: Vec<HashSet<usize>>,
+    /// For each file, the types its functions can be called on: the types it declares, their
+    /// supertypes, and the types extending them.
+    types: Vec<HashSet<String>>,
 }
 
 impl Code {
@@ -70,6 +78,7 @@ impl Code {
         Code {
             funs: functions(&files),
             sees: visibility(&files),
+            types: types(&files),
             files: files
                 .iter()
                 .enumerate()
@@ -82,6 +91,122 @@ impl Code {
     fn sees(&self, f: &Fun, at: usize) -> bool {
         f.at != at && self.sees[f.at].contains(&at)
     }
+
+    /// Whether function `f` calls `name` of file `at`: it names it, can see the file, and, when
+    /// `typed` (the name is a member function there) and `f` calls it only on receivers of known
+    /// types, one of those types is one the file's classes can be.
+    fn calls(&self, f: &Fun, name: &str, at: usize, typed: bool) -> bool {
+        if !self.sees(f, at) || !f.words.contains(name) {
+            return false;
+        }
+        match f.typed.get(name) {
+            Some(types) if typed => types.iter().any(|t| self.types[at].contains(t)),
+            _ => true,
+        }
+    }
+}
+
+/// For each file, the types a receiver of a function declared there can have: the types the
+/// file declares, their supertypes, and every type extending one of them, followed.
+fn types(files: &[(&String, &String)]) -> Vec<HashSet<String>> {
+    let declared = re(r"\b(?:class|object|interface)\s+([A-Z]\w*)");
+    let mut supers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut own: Vec<Vec<String>> = Vec::new();
+    for (_, text) in files {
+        let mut names = Vec::new();
+        for c in declared.captures_iter(text) {
+            let s = supertypes(&text[c.get(0).unwrap().end()..]);
+            supers.entry(c[1].to_string()).or_default().extend(s);
+            names.push(c[1].to_string());
+        }
+        own.push(names);
+    }
+    let mut subs: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (t, ss) in &supers {
+        for s in ss {
+            subs.entry(s.as_str()).or_default().push(t.as_str());
+        }
+    }
+    own.iter()
+        .map(|names| {
+            let mut out: HashSet<String> = HashSet::new();
+            let mut up: Vec<&str> = names.iter().map(String::as_str).collect();
+            while let Some(t) = up.pop() {
+                if out.insert(t.to_string()) {
+                    up.extend(supers.get(t).into_iter().flatten().map(String::as_str));
+                }
+            }
+            let mut down: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut seen: HashSet<&str> = HashSet::new();
+            while let Some(t) = down.pop() {
+                if seen.insert(t) {
+                    out.insert(t.to_string());
+                    down.extend(subs.get(t).into_iter().flatten());
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// The names a function's text calls on receivers of a known type, and those types; a name
+/// also used any other way is left out. A receiver's type is what the file declares for it
+/// (`repo: Repo`, `val repo = Repo(`), or the receiver itself when it is a type (`Repo.of()`).
+fn typed_calls(
+    body: &str,
+    file_types: &HashMap<String, HashSet<String>>,
+) -> HashMap<String, HashSet<String>> {
+    let mut typed: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut other: HashSet<String> = HashSet::new();
+    for c in WORD.find_iter(body) {
+        let name = c.as_str();
+        let before = &body[..c.start()];
+        let receiver = before
+            .strip_suffix("?.")
+            .or_else(|| before.strip_suffix("!!."))
+            .or_else(|| before.strip_suffix('.'))
+            .and_then(|b| {
+                let start = b
+                    .rfind(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                    .map_or(0, |i| i + 1);
+                let r = &b[start..];
+                (!r.is_empty() && !r.starts_with(|ch: char| ch.is_ascii_digit())).then_some(r)
+            });
+        let types: Option<HashSet<String>> = match receiver {
+            Some(r) if r.starts_with(|ch: char| ch.is_ascii_uppercase()) => {
+                Some(HashSet::from([r.to_string()]))
+            }
+            Some(r) if r != "this" && r != "it" => file_types.get(r).cloned(),
+            _ => None,
+        };
+        match types {
+            Some(t) => typed.entry(name.to_string()).or_default().extend(t),
+            None => {
+                other.insert(name.to_string());
+            }
+        }
+    }
+    typed.retain(|n, _| !other.contains(n));
+    typed
+}
+
+/// What a file declares its names to be: `name: Type` (parameters, properties) and
+/// `val name = Type(`.
+fn declared_types(text: &str) -> HashMap<String, HashSet<String>> {
+    static TYPED: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"\b([a-z]\w*)\s*:\s*([A-Z]\w*)|\b(?:val|var)\s+([a-z]\w*)\s*=\s*([A-Z]\w*)\s*\(")
+    });
+    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+    for c in TYPED.captures_iter(text) {
+        let (n, t) = match (c.get(1), c.get(2)) {
+            (Some(n), Some(t)) => (n, t),
+            _ => (c.get(3).unwrap(), c.get(4).unwrap()),
+        };
+        out.entry(n.as_str().to_string())
+            .or_default()
+            .insert(t.as_str().to_string());
+    }
+    out
 }
 
 /// Every member function of these files, each with the text from its annotations to the next.
@@ -89,9 +214,11 @@ fn functions(files: &[(&String, &String)]) -> Vec<Fun> {
     let var = re(r"\{\w+\}");
     let lead = re(r"^\s*(@|//|\*|/\*\*)");
     let private = re(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:\w+\s+)*private\s");
+    let extension = re(r"\bfun\s+(?:<[^>]*>\s*)?[\w.<>, ?*]+\.\w+\s*\(");
     let mut funs = Vec::new();
     for (at, (file, text)) in files.iter().enumerate() {
         let lines: Vec<&str> = text.split('\n').collect();
+        let file_types = declared_types(text);
         let base = BASE
             .captures(text)
             .map_or("", |c| c.get(1).unwrap().as_str());
@@ -114,13 +241,17 @@ fn functions(files: &[(&String, &String)]) -> Vec<Fun> {
                 }
                 _ => None,
             };
+            let body = lines[a..end].join("\n");
             funs.push(Fun {
                 file: file.to_string(),
                 at,
                 name: name.to_string(),
                 private: private.is_match(lines[*i]),
                 route,
-                words: words(&lines[a..end].join("\n")),
+                words: words(&body),
+                typed: typed_calls(&body, &file_types),
+                member: lines[*i].starts_with(char::is_whitespace)
+                    && !extension.is_match(lines[*i]),
             });
         }
     }
@@ -161,6 +292,15 @@ pub fn pieces(text: &str) -> Vec<(Option<String>, String)> {
 /// library function does not move an unrelated project function of the same name onto its route.
 pub fn routes_for(code: &Code, file: &str, name: &str) -> Option<BTreeSet<String>> {
     let &at = code.files.get(file)?;
+    routes_in(code, at, name, &mut HashSet::new())
+}
+
+fn routes_in<'a>(
+    code: &'a Code,
+    at: usize,
+    name: &'a str,
+    visiting: &mut HashSet<&'a str>,
+) -> Option<BTreeSet<String>> {
     let funs = &code.funs;
     let own: Vec<&Fun> = funs
         .iter()
@@ -171,16 +311,29 @@ pub fn routes_for(code: &Code, file: &str, name: &str) -> Option<BTreeSet<String
         return Some(routes);
     }
     if !own.is_empty() && own.iter().all(|f| f.private) {
+        // Called from its own file only: the routes of the functions there calling it.
+        if !visiting.insert(name) {
+            return Some(BTreeSet::new());
+        }
         let callers: Vec<&Fun> = funs
             .iter()
             .filter(|f| f.at == at && f.name != name && f.words.contains(name))
             .collect();
-        if callers.is_empty() || callers.iter().any(|f| f.route.is_none()) {
+        if callers.is_empty() {
             return None;
         }
-        return Some(callers.iter().filter_map(|f| f.route.clone()).collect());
+        for c in callers {
+            match &c.route {
+                Some(r) => {
+                    routes.insert(r.clone());
+                }
+                None => routes.extend(routes_in(code, at, &c.name, visiting)?),
+            }
+        }
+        return (!routes.is_empty() && routes.len() <= 15).then_some(routes);
     }
-    let mentions = |f: &&Fun| code.sees(f, at) && f.words.contains(name);
+    let typed = !own.is_empty() && own.iter().all(|f| f.member);
+    let mentions = |f: &&Fun| code.calls(f, name, at, typed);
     let mut hit: Vec<&Fun> = funs
         .iter()
         .filter(|f| f.route.is_some() && mentions(f))
@@ -195,7 +348,11 @@ pub fn routes_for(code: &Code, file: &str, name: &str) -> Option<BTreeSet<String
             return None;
         }
         let calls = |h: &Fun, c: &Fun| {
-            h.words.contains(&c.name) && (h.at == c.at || (!c.private && code.sees(h, c.at)))
+            if h.at == c.at {
+                h.words.contains(&c.name)
+            } else {
+                !c.private && code.calls(h, &c.name, c.at, c.member)
+            }
         };
         hit = funs
             .iter()
@@ -420,8 +577,11 @@ mod tests {
             routes("week/Repo.kt", "load"),
             Some(vec!["/api/week".to_string()])
         );
-        // A private helper is named only in its own file: nothing resolves.
-        assert_eq!(routes("week/WeekService.kt", "group"), None);
+        // A private helper serves the routes of the functions of its file calling it.
+        assert_eq!(
+            routes("week/WeekService.kt", "group"),
+            Some(vec!["/api/week".to_string()])
+        );
     }
 
     #[test]
@@ -479,6 +639,47 @@ mod tests {
         assert_eq!(routes("b/Port.kt"), a);
         assert_eq!(routes("c/Adapter.kt"), a);
         assert_eq!(routes("d/Other.kt"), None);
+    }
+
+    #[test]
+    fn a_call_on_a_typed_receiver_reaches_only_that_types_function() {
+        let texts = texts(&[
+            (
+                "c/Controller.kt",
+                "package c\nimport a.A\nimport b.B\n@RequestMapping(\"/api/c\")\nclass CController(private val a: A, private val b: B) {\n    @PutMapping\n    fun put() = a.save()\n\n    @GetMapping\n    fun get() = b.load()\n}\n",
+            ),
+            ("a/A.kt", "package a\nclass A {\n    fun save() = 1\n}\n"),
+            (
+                "b/B.kt",
+                "package b\nclass B {\n    fun save() = 2\n\n    fun load() = 3\n}\n",
+            ),
+        ]);
+        let code = Code::new(&texts);
+        let routes = |file: &str| routes_for(&code, &format!("{APP_KOTLIN}{file}"), "save");
+        assert_eq!(
+            routes("a/A.kt"),
+            Some(BTreeSet::from(["/api/c".to_string()]))
+        );
+        assert_eq!(routes("b/B.kt"), None);
+    }
+
+    #[test]
+    fn a_private_function_serves_the_routes_of_the_functions_of_its_file_calling_it() {
+        let texts = texts(&[
+            (
+                "w/Controller.kt",
+                "package w\n@RequestMapping(\"/api/week\")\nclass WeekController(private val s: WeekService) {\n    @GetMapping\n    fun get() = s.week()\n}\n",
+            ),
+            (
+                "w/WeekService.kt",
+                "package w\nclass WeekService {\n    fun week() = assemble(1)\n\n    private fun assemble(x: Int) = x\n}\n",
+            ),
+        ]);
+        let code = Code::new(&texts);
+        assert_eq!(
+            routes_for(&code, &format!("{APP_KOTLIN}w/WeekService.kt"), "assemble"),
+            Some(BTreeSet::from(["/api/week".to_string()]))
+        );
     }
 
     #[test]

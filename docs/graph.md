@@ -120,6 +120,10 @@ Some files are split before ownership:
   handlers there naming it, when only handlers do, and otherwise goes to the file's owners. So a
   handler starting to call a library function (`.trim()`) does not move an unrelated project
   function of the same name onto its route.
+  A member function called on a receiver whose type the caller's file declares (`repo: Repo`,
+  `val repo = Repo(`, `Repo.of()`) counts only when that type is one its class can be (the
+  class, its supertypes, or a type extending it); any other use of the name still counts. A
+  private function serves the routes of the functions of its file calling it, followed.
 - A Kotlin file with declarations owned apart: each such declaration to its own node, the rest
   of the file to the file's owners.
 
