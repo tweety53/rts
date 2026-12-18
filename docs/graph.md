@@ -123,6 +123,10 @@ Some files are split before ownership:
 - A Kotlin file with declarations owned apart: each such declaration to its own node, the rest
   of the file to the file's owners.
 
+- A frontend API client (`*ApiImpl.kt`) owned by feature nodes is split by method: a method
+  calling `api/...` paths (literal, or built from a `const val` path) goes to those routes, any
+  other piece to the file's owners.
+
 Gateway and settings edits therefore never select every spec by themselves.
 
 Comments and layout are not part of any hash: Kotlin, Java and TypeScript are hashed as a token

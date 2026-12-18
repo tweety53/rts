@@ -319,26 +319,60 @@ fn supertypes(rest: &str) -> Vec<String> {
 
 /// A frontend API method and the path it calls.
 pub struct ApiMethod {
+    pub file: String,
     iface: String,
-    name: String,
-    path: String,
+    pub name: String,
+    pub path: String,
 }
 
-/// The methods of the frontend's `*ApiImpl.kt` files and the `api/...` paths they call.
+/// The frontend's API clients.
+pub static API_IMPL: LazyLock<Regex> = LazyLock::new(|| re(r"api/\w+ApiImpl\.kt$"));
+
+/// The methods of the frontend's `*ApiImpl.kt` files and the `api/...` paths they call. A path
+/// may be built from a string constant (`const val CARDIO = "api/cardio-workouts"`, then
+/// `"$CARDIO/$id"` or `post(CARDIO)`).
 pub fn api_methods(fe_texts: &BTreeMap<String, String>) -> Vec<ApiMethod> {
-    let file = re(r"api/\w+ApiImpl\.kt$");
     let path = re(r#""(api/[^"]+)""#);
     let var = re(r"\$\{[^}]+\}|\$\w+");
+    let constant =
+        re(r#"(?m)^\s*(?:(?:private|internal|public)\s+)?const val (\w+)\s*=\s*"(api/[^"$]*)""#);
+    let constants: Vec<(String, String)> = fe_texts
+        .values()
+        .flat_map(|t| constant.captures_iter(t))
+        .map(|c| (c[1].to_string(), c[2].to_string()))
+        .collect();
+    let uses: Vec<(Regex, Regex, &str)> = constants
+        .iter()
+        .map(|(n, v)| {
+            (
+                re(&format!(r"\$\{{{n}\}}|\${n}\b")),
+                re(&format!(r"\(\s*{n}\s*[,)]")),
+                v.as_str(),
+            )
+        })
+        .collect();
     let mut out = Vec::new();
-    for (f, text) in fe_texts.iter().filter(|(f, _)| file.is_match(f)) {
+    for (f, text) in fe_texts.iter().filter(|(f, _)| API_IMPL.is_match(f)) {
         let iface = f.rsplit('/').next().unwrap().trim_end_matches("Impl.kt");
-        let mut current: Option<&str> = None;
+        let mut current: Option<String> = None;
         for l in text.split('\n') {
-            if let Some(c) = MEMBER.captures(l) {
-                current = c.get(2).map(|m| m.as_str());
+            let mut line = l.to_string();
+            for (inside, bare, value) in &uses {
+                if line.contains("const val") {
+                    break;
+                }
+                line = inside.replace_all(&line, *value).into_owned();
+                if bare.is_match(&line) {
+                    line = format!("{line} \"{value}\"");
+                }
             }
-            if let (Some(p), Some(name)) = (path.captures(l), current) {
+            let l = line.as_str();
+            if let Some(c) = MEMBER.captures(l) {
+                current = c.get(2).map(|m| m.as_str().to_string());
+            }
+            if let (Some(p), Some(name)) = (path.captures(l), &current) {
                 out.push(ApiMethod {
+                    file: f.clone(),
                     iface: iface.to_string(),
                     name: name.to_string(),
                     path: format!("/{}", var.replace_all(&p[1], "{}")),
