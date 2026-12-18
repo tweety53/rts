@@ -92,6 +92,12 @@ Some files are split before ownership:
   handlers naming a function that names it (at most 30 such); `smoke` too when security or web
   filter code names it. A piece above every declaration (imports), or whose routes do not
   resolve or number more than 15, goes to the file's owners.
+  Unlike the script, a name counts only from a file that can call into the piece's file: its
+  own package, a package it imports, a file declaring a type it names, or an implementation of
+  such a type. A private function is called from its own file only: it serves the routes of the
+  handlers there naming it, when only handlers do, and otherwise goes to the file's owners. So a
+  handler starting to call a library function (`.trim()`) does not move an unrelated project
+  function of the same name onto its route.
 - A Kotlin file with declarations owned apart: each such declaration to its own node, the rest
   of the file to the file's owners.
 
@@ -150,11 +156,10 @@ carries the same lines.
 
 - The answer is only as good as the graph: a dependency it does not record is not seen. The lint
   catches unowned files and unmapped routes, not a wrong edge.
-- Route matching for backend pieces is the script's: names, not types, at most two hops, with
-  caps. It is not stable under unrelated edits: a function sharing a name with an unrelated
-  project function can move onto that function's routes, so a one-route edit can re-run most
-  specs (adding `.trim()` to the `PUT /api/units` handler took its picks from 4 to 64). A deeper
-  name-matched call graph was tried and dropped: it was stable but picked more specs on most
+- Route matching for backend pieces is by name, not type, at most two hops, with caps. Names
+  only count between files that can see each other, which keeps an unrelated function of the
+  same name off a route, but a common method name inside one package can still pick a wrong
+  route. A deeper name-matched call graph was tried and dropped: it picked more specs on most
   backend changes, because hub names such as `toResponse` resolve to dozens of functions.
 - The running stack is not checked: results describe the checkouts, and are only true when the
   services under test were built from them.

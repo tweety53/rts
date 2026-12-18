@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::facts::{self, Facts};
-use super::routes::{self, APP_KOTLIN, ApiMethod, Fun};
+use super::routes::{self, APP_KOTLIN, ApiMethod, Code};
 use super::text::{self, glob, literal_len};
 use crate::hash::{Digest, of_bytes};
 use crate::stack::{Analysis, Components};
@@ -250,7 +250,7 @@ pub struct Project {
     /// Helper definitions of all helper files, by name.
     helper_defs: BTreeMap<String, String>,
     /// The backend's member functions, and the frontend's API methods.
-    funs: Vec<Fun>,
+    code: Code,
     api: Vec<ApiMethod>,
     /// How often each identifier occurs across the frontend's and the backend's sources.
     fe_words: HashMap<String, usize>,
@@ -339,7 +339,7 @@ impl Project {
             pw_texts,
             tags,
             helper_defs,
-            funs: routes::functions(&be_texts),
+            code: Code::new(&be_texts),
             api: routes::api_methods(&fe_texts),
             fe_words: word_counts(&fe_texts),
             be_words: word_counts(&be_texts),
@@ -581,7 +581,7 @@ fn by_route(project: &Project, rel: &str, owners: &[&str], text: &str) -> Vec<(T
             .field(name.as_deref().unwrap_or(""))
             .field(&of_bytes(&text::normalized(rel, lines.as_bytes())))
             .finish();
-        let targets = match name.and_then(|n| routes::routes_for(&project.funs, rel, &n)) {
+        let targets = match name.and_then(|n| routes::routes_for(&project.code, rel, &n)) {
             Some(found) => found
                 .into_iter()
                 .map(|r| {
