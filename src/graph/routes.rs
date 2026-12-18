@@ -1,10 +1,12 @@
 //! Backend Kotlin by route: which routes a piece of backend code serves, and which specs call a
 //! route. A piece is a member function, or, outside any, the top-level declaration around it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
+
+use super::text::no_comments;
 
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
@@ -38,8 +40,6 @@ pub struct Fun {
     pub name: String,
     /// The route it maps, `{}` for a variable segment, when it is a controller's handler.
     pub route: Option<String>,
-    /// The identifiers its text uses.
-    words: HashSet<String>,
 }
 
 fn words(text: &str) -> HashSet<String> {
@@ -48,7 +48,7 @@ fn words(text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Every member function of these files, each with the text from its annotations to the next.
+/// Every member function of these files, and the route it maps.
 pub fn functions(texts: &BTreeMap<String, String>) -> Vec<Fun> {
     let var = re(r"\{\w+\}");
     let lead = re(r"^\s*(@|//|\*|/\*\*)");
@@ -63,8 +63,7 @@ pub fn functions(texts: &BTreeMap<String, String>) -> Vec<Fun> {
             .enumerate()
             .filter_map(|(i, l)| Some((i, MEMBER.captures(l)?.get(2)?.as_str())))
             .collect();
-        for (j, (i, name)) in starts.iter().enumerate() {
-            let end = starts.get(j + 1).map_or(lines.len(), |s| s.0);
+        for (i, name) in &starts {
             let mut a = *i;
             while a > 0 && lead.is_match(lines[a - 1]) {
                 a -= 1;
@@ -81,7 +80,6 @@ pub fn functions(texts: &BTreeMap<String, String>) -> Vec<Fun> {
                 file: file.clone(),
                 name: name.to_string(),
                 route,
-                words: words(&lines[a..end].join("\n")),
             });
         }
     }
@@ -111,51 +109,232 @@ pub fn pieces(text: &str) -> Vec<(Option<String>, String)> {
     groups
 }
 
-/// The routes a piece named `name` of `file` serves, as `rts-select.mjs` finds them: its own
-/// mapping; else the handlers that name it; else the handlers naming a function that names it
-/// (at most 30 such). `@smoke` joins when security or web filter code names it. `None` when
-/// nothing resolves or more than 15 routes do: the piece then counts for its file's owners.
-pub fn routes_for(funs: &[Fun], file: &str, name: &str) -> Option<BTreeSet<String>> {
-    let mut routes = BTreeSet::new();
-    let own: Vec<&Fun> = funs
-        .iter()
-        .filter(|f| f.file == file && f.name == name && f.route.is_some())
-        .collect();
-    if !own.is_empty() {
-        routes.extend(own.iter().filter_map(|f| f.route.clone()));
-        return Some(routes);
-    }
-    let mentions = |f: &&Fun, n: &str| f.file != file && f.words.contains(n);
-    let mut hit: Vec<&Fun> = funs
-        .iter()
-        .filter(|f| f.route.is_some() && mentions(f, name))
-        .collect();
-    if hit.is_empty() {
-        let callers: BTreeSet<&str> = funs
+/// Which routes every piece of the backend's main Kotlin serves, over a static call graph: a
+/// piece calls every piece whose name its text uses, and serves the routes of every handler
+/// that reaches it that way, any number of calls deep. Pieces that security or web filter code
+/// reaches serve `@smoke` as well. Names are not resolved to their declaration, so a call
+/// reaches every piece of that name: more routes, never fewer.
+pub struct CallGraph {
+    /// File and piece name -> routes served.
+    served: HashMap<(String, String), BTreeSet<String>>,
+}
+
+impl CallGraph {
+    pub fn new(texts: &BTreeMap<String, String>, funs: &[Fun]) -> CallGraph {
+        let filter = re(r"/(security|web)/[^/]*(Filter|Interceptor)\.kt$|/security/");
+        let files: Vec<(&String, String)> = texts
             .iter()
-            .filter(|f| f.route.is_none() && mentions(f, name))
-            .map(|f| f.name.as_str())
+            .filter(|(f, _)| f.starts_with(APP_KOTLIN))
+            .map(|(f, t)| (f, no_comments(t)))
             .collect();
-        if callers.len() > 30 {
-            return None;
+        let visible = visibility(&files);
+        // Every named piece, its file, and the identifiers its code uses.
+        let mut ids: Vec<(String, String)> = Vec::new();
+        let mut file_of: Vec<usize> = Vec::new();
+        let mut uses: Vec<HashSet<String>> = Vec::new();
+        let mut index: HashMap<(String, String), usize> = HashMap::new();
+        for (fi, (file, text)) in files.iter().enumerate() {
+            for (name, code) in pieces(text) {
+                let Some(name) = name else { continue };
+                let key = ((*file).clone(), name);
+                match index.get(&key) {
+                    Some(&i) => uses[i].extend(words(&code)),
+                    None => {
+                        index.insert(key.clone(), ids.len());
+                        ids.push(key);
+                        file_of.push(fi);
+                        uses.push(words(&code));
+                    }
+                }
+            }
         }
-        hit = funs
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, (_, name)) in ids.iter().enumerate() {
+            by_name.entry(name.as_str()).or_default().push(i);
+        }
+        // A piece calls the pieces its code names, in the files its file can see.
+        let calls: Vec<Vec<usize>> = uses
             .iter()
-            .filter(|f| f.route.is_some() && callers.iter().any(|c| f.words.contains(*c)))
+            .enumerate()
+            .map(|(i, words)| {
+                let sees = &visible[file_of[i]];
+                let mut out: Vec<usize> = words
+                    .iter()
+                    .filter_map(|w| by_name.get(w.as_str()))
+                    .flatten()
+                    .copied()
+                    .filter(|j| sees.contains(&file_of[*j]))
+                    .collect();
+                out.sort_unstable();
+                out.dedup();
+                out
+            })
             .collect();
+        // The roots: each route's handlers, and the filters for `@smoke`.
+        let mut roots: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for f in funs {
+            if let Some(route) = &f.route
+                && let Some(&i) = index.get(&(f.file.clone(), f.name.clone()))
+            {
+                roots.entry(route.clone()).or_default().push(i);
+            }
+        }
+        for (i, (file, _)) in ids.iter().enumerate() {
+            if filter.is_match(file) {
+                roots.entry("@smoke".to_string()).or_default().push(i);
+            }
+        }
+        // Route bits flow from callers to callees until nothing changes.
+        let routes: Vec<&String> = roots.keys().collect();
+        let width = routes.len().div_ceil(64);
+        let mut bits = vec![vec![0u64; width]; ids.len()];
+        let mut work = Vec::new();
+        for (r, starts) in roots.values().enumerate() {
+            for &i in starts {
+                bits[i][r / 64] |= 1 << (r % 64);
+                work.push(i);
+            }
+        }
+        while let Some(i) = work.pop() {
+            let from = bits[i].clone();
+            for &j in &calls[i] {
+                let mut grew = false;
+                for (w, b) in from.iter().enumerate() {
+                    let joined = bits[j][w] | b;
+                    grew |= joined != bits[j][w];
+                    bits[j][w] = joined;
+                }
+                if grew {
+                    work.push(j);
+                }
+            }
+        }
+        let served = ids
+            .into_iter()
+            .zip(bits)
+            .map(|(id, b)| {
+                let set = routes
+                    .iter()
+                    .enumerate()
+                    .filter(|(r, _)| b[r / 64] >> (r % 64) & 1 == 1)
+                    .map(|(_, route)| route.to_string())
+                    .collect();
+                (id, set)
+            })
+            .collect();
+        CallGraph { served }
     }
-    if hit.is_empty() {
-        return None;
+
+    /// The routes a piece serves; empty when no handler reaches it.
+    pub fn routes(&self, file: &str, name: &str) -> BTreeSet<String> {
+        self.served
+            .get(&(file.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_default()
     }
-    routes.extend(hit.iter().filter_map(|f| f.route.clone()));
-    let filter = re(r"/(security|web)/[^/]*(Filter|Interceptor)\.kt$|/security/");
-    if funs
+}
+
+/// For each file, the files whose code it can call: itself, its package, the packages it
+/// imports from, the files declaring a type it names, and the files whose classes implement or
+/// extend such a type (an interface's implementation is reached through the interface).
+fn visibility(files: &[(&String, String)]) -> Vec<HashSet<usize>> {
+    let package = re(r"(?m)^package\s+([\w.]+)");
+    let import = re(r"(?m)^import\s+([\w.]+?)(?:\.\*)?(?:\s+as\s+\w+)?\s*$");
+    let declared = re(r"\b(?:class|object|interface|typealias)\s+([A-Z]\w*)");
+    let packages: Vec<String> = files
         .iter()
-        .any(|f| filter.is_match(&f.file) && mentions(&f, name))
-    {
-        routes.insert("@smoke".to_string());
+        .map(|(_, t)| {
+            package
+                .captures(t)
+                .map_or(String::new(), |c| c[1].to_string())
+        })
+        .collect();
+    // Type name -> files declaring it; supertype name -> files with a class extending it.
+    let mut declares: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut extends: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (_, text)) in files.iter().enumerate() {
+        for c in declared.captures_iter(text) {
+            declares.entry(c[1].to_string()).or_default().push(i);
+            for s in supertypes(&text[c.get(0).unwrap().end()..]) {
+                extends.entry(s).or_default().push(i);
+            }
+        }
     }
-    (routes.len() <= 15).then_some(routes)
+    let mut by_package: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, p) in packages.iter().enumerate() {
+        by_package.entry(p.as_str()).or_default().push(i);
+    }
+    files
+        .iter()
+        .enumerate()
+        .map(|(i, (_, text))| {
+            let mut sees: HashSet<usize> = HashSet::from([i]);
+            sees.extend(by_package.get(packages[i].as_str()).into_iter().flatten());
+            for c in import.captures_iter(text) {
+                let path = &c[1];
+                for p in [path, path.rsplit_once('.').map_or("", |(p, _)| p)] {
+                    sees.extend(by_package.get(p).into_iter().flatten());
+                }
+            }
+            let mut types: Vec<&str> = words_iter(text)
+                .filter(|w| w.starts_with(|c: char| c.is_ascii_uppercase()))
+                .collect();
+            types.sort_unstable();
+            types.dedup();
+            let mut found: Vec<usize> = Vec::new();
+            for ty in &types {
+                found.extend(declares.get(*ty).into_iter().flatten());
+                found.extend(extends.get(*ty).into_iter().flatten());
+            }
+            // What a seen class implements makes the implementations of that seen too.
+            let mut queue = found.clone();
+            while let Some(f) = queue.pop() {
+                if !sees.insert(f) {
+                    continue;
+                }
+                for c in declared.captures_iter(&files[f].1) {
+                    queue.extend(extends.get(&c[1]).into_iter().flatten());
+                }
+            }
+            sees
+        })
+        .collect()
+}
+
+fn words_iter(text: &str) -> impl Iterator<Item = &str> {
+    WORD.find_iter(text).map(|m| m.as_str())
+}
+
+/// The types a class header extends or implements: the names after its `:`, outside the
+/// constructor's parentheses, up to its body.
+fn supertypes(rest: &str) -> Vec<String> {
+    let chars: Vec<char> = rest.chars().take(2000).collect();
+    let mut depth = 0i32;
+    let mut colon = false;
+    let mut header = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '(' | '<' => depth += 1,
+            ')' | '>' => depth -= 1,
+            '{' | '=' if depth <= 0 => break,
+            ':' if depth <= 0 => colon = true,
+            '\n' if depth <= 0 => {
+                let next: String = chars[i + 1..].iter().collect();
+                let next = next.trim_start();
+                let open = header.trim_end().ends_with(',') || (colon && header.trim().is_empty());
+                if !(open || next.starts_with(':') || next.starts_with(',')) {
+                    break;
+                }
+                header.push(' ');
+            }
+            _ if depth <= 0 && colon => header.push(c),
+            _ => {}
+        }
+    }
+    words_iter(&header)
+        .filter(|w| w.starts_with(|c: char| c.is_ascii_uppercase()))
+        .map(String::from)
+        .collect()
 }
 
 /// A frontend API method and the path it calls.
@@ -234,35 +413,92 @@ mod tests {
     const SERVICE: &str = "class WeekService(private val r: Repo) {\n    fun days() = r.load().map { group(it) }\n\n    fun move() = r.save()\n\n    private fun group(x: Int) = x\n}\n";
 
     #[test]
-    fn a_piece_serves_its_own_route_or_the_handlers_naming_it() {
-        let funs = functions(&texts(&[
+    fn a_piece_serves_the_routes_whose_handlers_reach_it() {
+        let texts = texts(&[
             ("week/WeekController.kt", CONTROLLER),
             ("week/WeekService.kt", SERVICE),
             (
                 "week/Repo.kt",
-                "class Repo {\n    fun load() = listOf(1)\n    fun save() = Unit\n}\n",
+                "class Repo {\n    fun load() = listOf(1)\n    fun save() = Unit\n    // load is not called here\n    fun unused() = 0\n}\n",
             ),
-        ]));
+            (
+                "security/AuthFilter.kt",
+                "class AuthFilter {\n    fun filter() = check()\n}\nfun check() = 1\n",
+            ),
+        ]);
+        let graph = CallGraph::new(&texts, &functions(&texts));
         let routes = |file: &str, name: &str| {
-            routes_for(&funs, &format!("{APP_KOTLIN}{file}"), name)
-                .map(|r| r.into_iter().collect::<Vec<_>>())
+            graph
+                .routes(&format!("{APP_KOTLIN}{file}"), name)
+                .into_iter()
+                .collect::<Vec<_>>()
         };
         assert_eq!(
             routes("week/WeekController.kt", "move"),
-            Some(vec!["/api/week/{}".to_string()])
+            vec!["/api/week/{}"]
         );
-        // `days` is named by the GET handler; `move` of the service by the PUT one.
+        // Any number of calls deep, and through a helper only its own file calls.
+        assert_eq!(routes("week/WeekService.kt", "days"), vec!["/api/week"]);
+        assert_eq!(routes("week/WeekService.kt", "group"), vec!["/api/week"]);
+        assert_eq!(routes("week/Repo.kt", "load"), vec!["/api/week"]);
+        // Both handlers name a `move`: a name reaches every piece of that name.
+        assert_eq!(routes("week/Repo.kt", "save"), vec!["/api/week/{}"]);
+        // Reached by no handler (a comment is no call); filter code serves `@smoke`.
+        assert!(routes("week/Repo.kt", "unused").is_empty());
+        assert_eq!(routes("security/AuthFilter.kt", "check"), vec!["@smoke"]);
+    }
+
+    #[test]
+    fn supertypes_are_read_from_the_class_header() {
         assert_eq!(
-            routes("week/WeekService.kt", "days"),
-            Some(vec!["/api/week".to_string()])
+            supertypes(" Foo(\n    val a: A,\n) : Bar,\n    Baz<C> {\n"),
+            vec!["Bar", "Baz"]
         );
-        // Two hops: `load` is named by the service's `days`, which the GET handler names.
         assert_eq!(
-            routes("week/Repo.kt", "load"),
-            Some(vec!["/api/week".to_string()])
+            supertypes(" X(val a: Int)\n\nfun f(): Int {"),
+            Vec::<String>::new()
         );
-        // A private helper is named only in its own file: nothing resolves.
-        assert_eq!(routes("week/WeekService.kt", "group"), None);
+        assert_eq!(
+            supertypes(" Port {\n    fun f(): Int\n}"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_call_reaches_only_files_the_caller_can_see() {
+        let texts = texts(&[
+            (
+                "a/Controller.kt",
+                "package a\nimport b.Port\n@RequestMapping(\"/api/a\")\nclass AController(val p: Port) {\n    @GetMapping\n    fun get() = p.toResponse()\n}\n",
+            ),
+            (
+                "b/Port.kt",
+                "package b\ninterface Port {\n    fun toResponse(): Int\n}\n",
+            ),
+            (
+                "c/Adapter.kt",
+                "package c\nclass Adapter : Port {\n    override fun toResponse() = 1\n}\n",
+            ),
+            (
+                "d/Other.kt",
+                "package d\nclass Other {\n    fun toResponse() = 2\n}\n",
+            ),
+        ]);
+        let graph = CallGraph::new(&texts, &functions(&texts));
+        let routes = |file: &str| {
+            graph
+                .routes(&format!("{APP_KOTLIN}{file}"), "toResponse")
+                .len()
+        };
+        // Through the interface to its implementation; not to an unrelated class's method.
+        assert_eq!(
+            (
+                routes("b/Port.kt"),
+                routes("c/Adapter.kt"),
+                routes("d/Other.kt")
+            ),
+            (1, 1, 0)
+        );
     }
 
     #[test]

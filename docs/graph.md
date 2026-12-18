@@ -86,11 +86,13 @@ Some files are split before ownership:
   header goes to the nodes sending it; the rest (filters, the sign-in routes, other settings)
   to `smoke`. Gateway code goes to `smoke`.
 - Backend main Kotlin owned by feature nodes is split into pieces: each member function, and,
-  outside any, the top-level declaration around it. A piece goes to the routes it serves, found
-  as `rts-select.mjs` finds them: its own mapping, else the handlers naming it, else the
-  handlers naming a function that names it (at most 30 such); `smoke` too when security or web
-  filter code names it. A piece above every declaration (imports), or whose routes do not
-  resolve or number more than 15, goes to the file's owners.
+  outside any, the top-level declaration around it. A piece goes to the routes whose handlers
+  reach it over a static call graph, any number of calls deep, and to `smoke` when security or
+  filter code reaches it. A piece calls every piece whose name its code uses, in the files its
+  file can see: itself, its package, the packages it imports, the files declaring a type it
+  names, and the files whose classes extend or implement such a type. Names are not resolved
+  further, so a call reaches every visible piece of that name: more routes, never fewer. A piece
+  above every declaration (imports), or that no handler reaches, goes to the file's owners.
 - A Kotlin file with declarations owned apart: each such declaration to its own node, the rest
   of the file to the file's owners.
 
@@ -127,8 +129,9 @@ The stack keeps a remembered green result per spec under a key made of content, 
 - A file no node owns re-runs every spec (the script selects its `named:unowned` list). A
   `playwright.config.ts`, package or migration-with-unknown-table change re-runs every spec, as
   in the script.
-- Backend Kotlin is narrowed to routes as in the script, but by piece: a piece's routes are found
-  from the current code, not from a diff.
+- Backend Kotlin is narrowed to routes, but by piece and over a call graph of any depth; the
+  script follows at most two calls from the changed function and gives up past 30 callers or 15
+  routes.
 - A helper change re-runs every spec importing the helper file; the script narrows it to the
   tests calling the changed function.
 - An added private constant nothing reads changes the key; the script ignores it.
