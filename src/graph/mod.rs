@@ -46,6 +46,10 @@ pub struct Target {
     /// of the spec outside its tests, and the helpers it runs; by default a unit is a spec file.
     #[arg(long, global = true)]
     per_test: bool,
+    /// A file listing spec files, one per line: only their specs or tests are units (a truth
+    /// suite). Their keys are the same as in the whole suite.
+    #[arg(long, global = true)]
+    suite: Option<PathBuf>,
 }
 
 fn parse_repo(value: &str) -> Result<(String, String), String> {
@@ -64,6 +68,7 @@ pub struct GraphStack {
     repos: Vec<(String, PathBuf)>,
     pw_args: Vec<String>,
     per_test: bool,
+    suite: Option<PathBuf>,
 }
 
 impl GraphStack {
@@ -81,6 +86,7 @@ impl GraphStack {
             repos,
             pw_args: target.pw_args,
             per_test: target.per_test,
+            suite: target.suite,
         })
     }
 
@@ -203,7 +209,15 @@ impl Stack for GraphStack {
                 errors.join("\n  ")
             );
         }
-        Ok(Box::new(Model::build(&project, self.per_test)?))
+        let model = Model::build(&project, self.per_test)?;
+        Ok(Box::new(match &self.suite {
+            Some(path) => {
+                let text = fs::read_to_string(path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                model.only(&text.split_whitespace().map(String::from).collect())
+            }
+            None => model,
+        }))
     }
 
     fn execute(&self, units: &[String], _watch: &HashSet<String>) -> Result<Execution> {

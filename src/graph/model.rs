@@ -1107,6 +1107,20 @@ impl Model {
     }
 }
 
+impl Model {
+    /// Only the units of these specs; their keys are what the whole suite gives them.
+    pub fn only(mut self, specs: &BTreeSet<String>) -> Model {
+        self.units.retain(|u| {
+            let spec = match u.rsplit_once(':') {
+                Some((s, line)) if line.chars().all(|c| c.is_ascii_digit()) => s,
+                _ => u.as_str(),
+            };
+            specs.contains(spec)
+        });
+        self
+    }
+}
+
 /// Whether a change to what node `id` owns reaches the spec, as `rts-select.mjs` decides it.
 /// `unit` is a spec, or one of its tests as `<spec>:<line>`; `named` lists either.
 fn affects(graph: &Graph, id: &str, unit: &str, closure: &BTreeSet<&str>, smoke: bool) -> bool {
@@ -1766,6 +1780,19 @@ mod tests {
                 "tests/shell.spec.ts:3",
                 "tests/shell.spec.ts:6"
             ]
+        );
+    }
+
+    #[test]
+    fn a_suite_keeps_the_units_of_its_specs_with_the_same_keys() {
+        let f = Fixture::new();
+        let all = f.test_model();
+        let suite = BTreeSet::from([PLAN.to_string()]);
+        let some = f.test_model().only(&suite);
+        assert_eq!(some.units(), ["tests/plan.spec.ts:2"]);
+        assert_eq!(
+            some.parts["tests/plan.spec.ts:2"],
+            all.parts["tests/plan.spec.ts:2"]
         );
     }
 

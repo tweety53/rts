@@ -12,7 +12,8 @@ running. A unit is a spec file, or, with `--per-test`, a test (see below).
 Options: `--root` (the Playwright checkout), `--graph` (the graph, relative to the root, default
 `rts/graph.json`), `--repo PREFIX=NAME|PATH` (a checkout the graph's globs name by prefix;
 repeat), `--pw-arg` (an argument for `playwright test`, repeatable; the arguments are also the
-default scope).
+default scope). `--suite FILE` keeps only the units of the spec files it lists (one per line,
+such as `rts/small-suite.txt`); their keys are those of the whole suite.
 
 A `--repo` NAME is a sibling checkout, found like the suite's own `env.ts` finds the backend:
 when the root is a worktree (`<projects>/<x>-worktrees/<name>`), the worktree of the same name
