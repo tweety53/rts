@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::facts::{self, Facts};
+use super::routes::{self, APP_KOTLIN, ApiMethod, Fun};
 use super::text::{self, glob, literal_len};
 use crate::hash::{Digest, of_bytes};
 use crate::stack::{Analysis, Components};
@@ -247,6 +248,9 @@ pub struct Project {
     tags: BTreeMap<String, BTreeSet<String>>,
     /// Helper definitions of all helper files, by name.
     helper_defs: BTreeMap<String, String>,
+    /// The backend's member functions, and the frontend's API methods.
+    funs: Vec<Fun>,
+    api: Vec<ApiMethod>,
 }
 
 impl Project {
@@ -329,10 +333,12 @@ impl Project {
             spec_files,
             helper_files,
             pw_texts,
-            fe_texts,
-            be_texts,
             tags,
             helper_defs,
+            funs: routes::functions(&be_texts),
+            api: routes::api_methods(&fe_texts),
+            be_texts,
+            fe_texts,
         })
     }
 
@@ -426,6 +432,9 @@ fn texts(checkout: &Checkout, keep: impl Fn(&str) -> bool) -> Result<BTreeMap<St
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Target {
     Node(String),
+    /// A backend route (`{}` one segment): the specs naming it, and those reaching a screen whose
+    /// API method calls it.
+    Route(String),
     /// The specs carrying `@smoke` tests: what `rts-select.mjs` answers with its smoke tail.
     Smoke,
     /// A migration naming no table or one no node owns: every spec.
@@ -471,6 +480,17 @@ fn split_file(project: &Project, prefix: &str, rel: &str, content: &[u8]) -> Vec
         if APP_YML.is_match(rel) {
             return app_yml(project, &text());
         }
+        let plain = |o: &&str| {
+            let n = &graph.nodes[*o];
+            !n.probe && !n.all && !n.inert
+        };
+        if rel.starts_with(APP_KOTLIN)
+            && rel.ends_with(".kt")
+            && !owners.is_empty()
+            && owners.iter().all(plain)
+        {
+            return by_route(project, rel, &owners, &text());
+        }
     }
     let declared = graph.declaration_owners(&path);
     if !declared.is_empty() && rel.ends_with(".kt") {
@@ -499,6 +519,33 @@ fn split_file(project: &Project, prefix: &str, rel: &str, content: &[u8]) -> Vec
         .into_iter()
         .map(|t| (t, digest.clone()))
         .collect()
+}
+
+/// Backend Kotlin owned by feature nodes, piece by piece: a piece whose routes resolve goes to
+/// them, any other to the file's owners.
+fn by_route(project: &Project, rel: &str, owners: &[&str], text: &str) -> Vec<(Target, String)> {
+    let mut out = Vec::new();
+    for (name, lines) in routes::pieces(text) {
+        let digest = Digest::new()
+            .field(name.as_deref().unwrap_or(""))
+            .field(&of_bytes(&text::normalized(rel, lines.as_bytes())))
+            .finish();
+        let targets = match name.and_then(|n| routes::routes_for(&project.funs, rel, &n)) {
+            Some(found) => found
+                .into_iter()
+                .map(|r| {
+                    if r == "@smoke" {
+                        Target::Smoke
+                    } else {
+                        Target::Route(r)
+                    }
+                })
+                .collect(),
+            None => file_targets(&project.graph, owners),
+        };
+        out.extend(targets.into_iter().map(|t| (t, digest.clone())));
+    }
+    out
 }
 
 fn file_targets(graph: &Graph, owners: &[&str]) -> Vec<Target> {
@@ -816,6 +863,22 @@ impl Model {
                 assets.entry(spec).or_default().insert(f.clone());
             }
         }
+        // Each route's pattern, and the nodes owning the screens that call it.
+        let route_reach: BTreeMap<&str, (Regex, BTreeSet<&str>)> = pieces
+            .keys()
+            .filter_map(|t| match t {
+                Target::Route(r) => Some(r.as_str()),
+                _ => None,
+            })
+            .map(|r| {
+                let pattern = routes::route_pattern(r);
+                let nodes = routes::callers_of(&pattern, &project.api, &project.fe_texts)
+                    .into_iter()
+                    .flat_map(|f| graph.owners_of(&format!("fe:{f}")))
+                    .collect();
+                (r, (pattern, nodes))
+            })
+            .collect();
         let mut parts = HashMap::new();
         let mut facts = HashMap::new();
         for spec in &units {
@@ -833,12 +896,18 @@ impl Model {
             for (target, hash) in &pieces {
                 let reaches = match target {
                     Target::Node(id) => affects(graph, id, spec, &closure, smoke),
+                    Target::Route(r) => {
+                        let (pattern, nodes) = &route_reach[r.as_str()];
+                        spec_facts.endpoints.iter().any(|e| pattern.is_match(e))
+                            || nodes.iter().any(|n| closure.contains(n))
+                    }
                     Target::Smoke => smoke,
                     Target::Migrations | Target::Unowned => true,
                 };
                 if reaches {
                     let component = match target {
                         Target::Node(id) => name(id),
+                        Target::Route(r) => name(&format!("route:{r}")),
                         Target::Smoke => "smoke",
                         Target::Migrations => "migrations",
                         Target::Unowned => "unowned",
@@ -1311,6 +1380,49 @@ mod tests {
                 (SHELL, &["config"])
             ])
         );
+    }
+
+    #[test]
+    fn backend_code_whose_route_resolves_reaches_the_specs_calling_the_route() {
+        let f = Fixture::new();
+        let controller = "be/src/app/src/main/kotlin/plan/PlanController.kt";
+        f.write(
+            controller,
+            "@RequestMapping(\"/api/plans\")\nclass PlanController {\n    @GetMapping(\"/{id}\")\n    fun one() = 1\n\n    @PostMapping\n    fun add() = 2\n}\n",
+        );
+        // The handler of the route the plan spec calls.
+        let got = stale_after(&f, |f| {
+            f.write(
+                controller,
+                &fs::read_to_string(f.dir.path().join(controller))
+                    .unwrap()
+                    .replace("= 1", "= 3"),
+            )
+        });
+        assert_eq!(got, stale(&[(PLAN, &["route:/api/plans/{}"])]));
+        // A route no spec calls reaches no spec; a comment reaches nothing.
+        let got = stale_after(&f, |f| {
+            f.write(
+                controller,
+                &fs::read_to_string(f.dir.path().join(controller))
+                    .unwrap()
+                    .replace("= 2", "= 4 // four"),
+            )
+        });
+        assert_eq!(got, stale(&[]));
+        // The class head resolves to no route: it counts for the file's owner.
+        let got = stale_after(&f, |f| {
+            f.write(
+                controller,
+                &fs::read_to_string(f.dir.path().join(controller))
+                    .unwrap()
+                    .replace(
+                        "class PlanController {",
+                        "class PlanController(val x: Int) {",
+                    ),
+            )
+        });
+        assert_eq!(got, stale(&[(PLAN, &["ep:plan"])]));
     }
 
     #[test]

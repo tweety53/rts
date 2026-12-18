@@ -64,6 +64,7 @@ followed over `deps`: the result is the spec's closure (`analyze --units` shows 
 | `helpers` | the Playwright files it imports, followed through their imports |
 | `config` | `playwright.config.ts` and what it imports |
 | a node id (`scr:cardio-plan`, `ep:cycles`) | everything the node owns, for every node whose change reaches the spec (below) |
+| `route:<path>` (`route:/api/week`) | the backend code serving the route, for the specs naming the path and those reaching a screen whose API method calls it |
 | `smoke` | gateway code and settings, Spring's own keys, keys nothing reads: for the specs with `@smoke` tests |
 | `migrations` | migrations naming no table, or one no node owns: every spec |
 | `unowned` | every file no node owns: every spec |
@@ -84,6 +85,12 @@ Some files are split before ownership:
   paths (route id and target), so a route moved in front of it reaches it; an allowed CORS
   header goes to the nodes sending it; the rest (filters, the sign-in routes, other settings)
   to `smoke`. Gateway code goes to `smoke`.
+- Backend main Kotlin owned by feature nodes is split into pieces: each member function, and,
+  outside any, the top-level declaration around it. A piece goes to the routes it serves, found
+  as `rts-select.mjs` finds them: its own mapping, else the handlers naming it, else the
+  handlers naming a function that names it (at most 30 such); `smoke` too when security or web
+  filter code names it. A piece above every declaration (imports), or whose routes do not
+  resolve or number more than 15, goes to the file's owners.
 - A Kotlin file with declarations owned apart: each such declaration to its own node, the rest
   of the file to the file's owners.
 
@@ -120,8 +127,8 @@ The stack keeps a remembered green result per spec under a key made of content, 
 - A file no node owns re-runs every spec (the script selects its `named:unowned` list). A
   `playwright.config.ts`, package or migration-with-unknown-table change re-runs every spec, as
   in the script.
-- Backend Kotlin is judged by node: the script narrows a change to the routes whose handlers call
-  the changed function; the stack re-runs every spec reaching the owning node.
+- Backend Kotlin is narrowed to routes as in the script, but by piece: a piece's routes are found
+  from the current code, not from a diff.
 - A helper change re-runs every spec importing the helper file; the script narrows it to the
   tests calling the changed function.
 - An added private constant nothing reads changes the key; the script ignores it.

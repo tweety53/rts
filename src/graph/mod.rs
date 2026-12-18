@@ -9,6 +9,7 @@ mod facts;
 mod lint;
 mod model;
 mod playwright;
+mod routes;
 mod text;
 
 use std::collections::{HashMap, HashSet};
