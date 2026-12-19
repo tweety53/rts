@@ -16,7 +16,7 @@ fn re(pattern: &str) -> Regex {
 pub struct Facts {
     /// Paths under `/api` or `/admin`, variables as `{}`.
     pub endpoints: BTreeSet<String>,
-    /// Test tags, and `screen_<room>` for every room it expects.
+    /// Test tags, and `screen_<room>` for every room it expects or `signInAt` starts it on.
     pub tags: BTreeSet<String>,
 }
 
@@ -34,7 +34,8 @@ pub fn of_spec(
         LazyLock::new(|| re(r#"[`'"](?:\$\{\w+\})?(/(?:api|admin)/[^`'"?\s]*)"#));
     static TAG: LazyLock<Regex> =
         LazyLock::new(|| re(r#"['"`]((?:screen_)?[a-z][a-z0-9]*_[a-z0-9_]+)"#));
-    static ROOM: LazyLock<Regex> = LazyLock::new(|| re(r#"expectRoom\(\s*\w+,\s*['"`](\w+)"#));
+    static ROOM: LazyLock<Regex> =
+        LazyLock::new(|| re(r#"(?:expectRoom\(\s*\w+|\bsignInAt\(\s*\w+,\s*\w+),\s*['"`](\w+)"#));
     let mut facts = Facts::default();
     for c in LIT.captures_iter(&all) {
         facts.endpoints.insert(endpoint(&c[1]));
@@ -223,6 +224,14 @@ mod tests {
             facts.tags,
             BTreeSet::from(["cardio_row_x".to_string(), "screen_home".to_string()])
         );
+    }
+
+    #[test]
+    fn a_test_starting_on_a_room_through_sign_in_at_names_that_room() {
+        let plumbing = BTreeSet::from(["signInAt".to_string()]);
+        let spec = "test('x', async () => { await signInAt(page, user, 'settings', id); await signInOnFrame(page, user, 'kan-1/FV0'); });";
+        let facts = of_spec(spec, &BTreeMap::new(), &BTreeMap::new(), &plumbing);
+        assert_eq!(facts.tags, BTreeSet::from(["screen_settings".to_string()]));
     }
 
     #[test]

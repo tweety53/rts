@@ -74,7 +74,9 @@ the spec files `specs` lists.
 
 Its hand-written links; the endpoint nodes of the `/api` and `/admin` paths its text and the
 feature helpers it calls name (sign-in and admin plumbing paths aside); the owners of the
-frontend files declaring the test tags and rooms it names; the theme (`vis:theme`) for a
+frontend files declaring the test tags and rooms it names (a room
+`expectRoom` waits for, or the one `signInAt` starts a test on through the saved back stack, so
+a test starting there does not pass through Home); the theme (`vis:theme`) for a
 `fidelity/` spec and the server clock (`be:clock`) for one calling `pinServerDay(`. Those are
 followed over `deps`: the result is the spec's closure (`analyze --units` shows it).
 
