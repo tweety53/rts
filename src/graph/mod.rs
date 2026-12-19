@@ -50,6 +50,11 @@ pub struct Target {
     /// suite). Their keys are the same as in the whole suite.
     #[arg(long, global = true)]
     suite: Option<PathBuf>,
+    /// The UI tests' frontend Kotlin is left to the `playwright` stack, which keys each test on
+    /// the functions it is seen to run: the frontend's main Kotlin sources leave the keys of
+    /// every unit outside `api/`.
+    #[arg(long, global = true)]
+    observed_frontend: bool,
 }
 
 fn parse_repo(value: &str) -> Result<(String, String), String> {
@@ -68,6 +73,7 @@ pub struct GraphStack {
     repos: Vec<(String, PathBuf)>,
     pw_args: Vec<String>,
     per_test: bool,
+    observed_frontend: bool,
     suite: Option<PathBuf>,
 }
 
@@ -86,6 +92,7 @@ impl GraphStack {
             repos,
             pw_args: target.pw_args,
             per_test: target.per_test,
+            observed_frontend: target.observed_frontend,
             suite: target.suite,
         })
     }
@@ -209,7 +216,7 @@ impl Stack for GraphStack {
                 errors.join("\n  ")
             );
         }
-        let model = Model::build(&project, self.per_test)?;
+        let model = Model::build(&project, self.per_test, self.observed_frontend)?;
         Ok(Box::new(match &self.suite {
             Some(path) => {
                 let text = fs::read_to_string(path)

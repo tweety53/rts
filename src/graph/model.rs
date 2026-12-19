@@ -883,6 +883,17 @@ fn join(dir: &str, rel: &str) -> String {
     parts.join("/")
 }
 
+/// A main Kotlin source of a module (`shared/src/commonMain/kotlin/...kt`): code a UI test runs as
+/// compiled functions, not test code, resources or build files.
+fn main_kotlin(rel: &str) -> bool {
+    rel.ends_with(".kt")
+        && rel
+            .split('/')
+            .collect::<Vec<_>>()
+            .windows(3)
+            .any(|w| w[0] == "src" && w[1].ends_with("Main") && w[2] == "kotlin")
+}
+
 /// A component name for the state file: node ids are names, and names live for the process.
 fn name(s: &str) -> &'static str {
     static NAMES: LazyLock<Mutex<BTreeSet<&'static str>>> = LazyLock::new(Mutex::default);
@@ -915,10 +926,12 @@ pub struct Model {
 impl Model {
     /// The model of every spec, or, `per_test`, of every test of every spec (`<spec>:<line>`; a
     /// spec whose tests cannot be told apart stays one unit).
-    pub fn build(project: &Project, per_test: bool) -> Result<Model> {
+    pub fn build(project: &Project, per_test: bool, observed_frontend: bool) -> Result<Model> {
         let graph = &project.graph;
-        // Every file's pieces, by where they go.
+        // Every file's pieces, by where they go; and the same without the frontend's main Kotlin,
+        // for the UI units when `observed_frontend` leaves that code to what each test is seen to run.
         let mut pieces: BTreeMap<Target, Digest> = BTreeMap::new();
+        let mut ui_pieces: BTreeMap<Target, Digest> = BTreeMap::new();
         for checkout in &project.checkouts {
             for rel in &checkout.files {
                 let path = checkout.root.join(rel);
@@ -930,7 +943,15 @@ impl Model {
                     continue;
                 };
                 let label = format!("{}:{rel}", checkout.prefix);
+                let observed = observed_frontend && checkout.prefix == "fe" && main_kotlin(rel);
                 for (target, hash) in split_file(project, &checkout.prefix, rel, &content) {
+                    if !observed {
+                        ui_pieces
+                            .entry(target.clone())
+                            .or_insert_with(Digest::new)
+                            .field(&label)
+                            .field(&hash);
+                    }
                     pieces
                         .entry(target)
                         .or_insert_with(Digest::new)
@@ -941,6 +962,10 @@ impl Model {
         }
         let pieces: BTreeMap<Target, String> =
             pieces.into_iter().map(|(t, d)| (t, d.finish())).collect();
+        let ui_pieces: BTreeMap<Target, String> = ui_pieces
+            .into_iter()
+            .map(|(t, d)| (t, d.finish()))
+            .collect();
         let pw_root = &project
             .checkouts
             .iter()
@@ -1063,7 +1088,13 @@ impl Model {
                 ("helpers", unit.helpers.clone()),
                 ("config", config.clone()),
             ]);
-            for (target, hash) in &pieces {
+            // A UI unit's frontend Kotlin is keyed by the `playwright` stack instead.
+            let own_pieces = if observed_frontend && !spec.starts_with("api/") {
+                &ui_pieces
+            } else {
+                &pieces
+            };
+            for (target, hash) in own_pieces {
                 let reaches = match target {
                     Target::Node(id) => affects(graph, id, &unit.id, &closure, smoke),
                     Target::Route(r) => {
@@ -1322,11 +1353,11 @@ pub mod testkit {
         }
 
         pub fn model(&self) -> Model {
-            Model::build(&self.project().unwrap(), false).unwrap()
+            Model::build(&self.project().unwrap(), false, false).unwrap()
         }
 
         pub fn test_model(&self) -> Model {
-            Model::build(&self.project().unwrap(), true).unwrap()
+            Model::build(&self.project().unwrap(), true, false).unwrap()
         }
     }
 }
@@ -1374,6 +1405,44 @@ mod tests {
             .iter()
             .map(|(u, why)| (u.to_string(), why.iter().map(|w| w.to_string()).collect()))
             .collect()
+    }
+
+    #[test]
+    fn observed_frontend_leaves_main_kotlin_out_of_the_ui_units_keys_only() {
+        let f = Fixture::new();
+        let file = "fe/shared/src/commonMain/kotlin/Extra.kt";
+        f.write(file, "fun extra() = 1\n");
+        let build = |f: &Fixture| Model::build(&f.project().unwrap(), false, true).unwrap();
+        let before = build(&f);
+        f.write(file, "fun extra() = 2\n");
+        let after = build(&f);
+        let stale: Vec<&String> = after
+            .units()
+            .iter()
+            .filter(|u| before.parts[*u] != after.parts[*u])
+            .collect();
+        // The file is owned by no node (`unowned`, every unit): only the API spec, which drives no
+        // frontend, still sees it.
+        assert_eq!(stale, [API]);
+        // A frontend resource stays in every unit's key.
+        let before = build(&f);
+        f.write("fe/shared/src/commonMain/composeResources/a.xml", "<a/>\n");
+        let after = build(&f);
+        assert!(
+            after
+                .units()
+                .iter()
+                .all(|u| before.parts[u] != after.parts[u])
+        );
+    }
+
+    #[test]
+    fn main_kotlin_is_a_main_source_sets_kotlin() {
+        assert!(main_kotlin("shared/src/commonMain/kotlin/a/B.kt"));
+        assert!(main_kotlin("webApp/src/wasmJsMain/kotlin/Main.kt"));
+        assert!(!main_kotlin("shared/src/commonTest/kotlin/a/BTest.kt"));
+        assert!(!main_kotlin("shared/src/commonMain/composeResources/a.xml"));
+        assert!(!main_kotlin("build.gradle.kts"));
     }
 
     #[test]

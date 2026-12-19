@@ -53,6 +53,16 @@ with a literal title, or the same on a name bound to `test` (`import { test as b
 `const test = base.extend(...)`). A spec with a test whose title is not a literal (`test(id,
 ...)` in a loop) stays one unit. Results are kept apart from spec-file results (`graph-test-1`).
 
+## The UI tests' frontend, observed
+
+With `--observed-frontend`, the frontend's main Kotlin sources (`fe:` files under
+`src/<set>Main/kotlin/`) leave the keys of every unit outside `api/`: those tests' frontend code is
+left to the `playwright` stack ([playwright.md](playwright.md)), which keys each test on the
+functions it is seen to run. A run selects what either stack finds stale. Everything else stays:
+the nodes keep their files for ownership, the lint and the screens' routes (a route still reaches
+the specs driving a screen whose API method calls it), and frontend resources, build files and
+`api/` specs are keyed as before.
+
 ## What the stack reads from the graph
 
 - `nodes`: each with `files` (globs prefixed by checkout, `fe:`, `be:`, `adm:`, `pw:`; a `$VAR`
