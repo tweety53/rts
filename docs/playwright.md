@@ -116,6 +116,8 @@ replaced by what it stands for:
 | class id (the `i64.const` of the id a class's `<class>_rtti` global carries, read after its `global.get; i32.const; i32.const`) | the class's name |
 | interface id (the `i64.const` of an id that a `_rtti` global lists as implemented) | `interface`: no global names an interface |
 | absolute source path inside a global's name (the compiler writes the source file's path into the signature literals of function references) | cut to the module directory (`shared/src/…`): a build cache hands one checkout's output to another, so the path says nothing about the code |
+| string literal passed straight to Compose's `sourceInformation`, `sourceInformationMarkerStart` or `traceEventStart` | `source information`: it holds source lines and offsets for tooling and tracing, so an edit above a composable shifts it without changing what the composable does |
+| `global.set` of a constant (or a string literal) into a global nothing reads | dropped with its constant: the global is not imported or exported, and no initializer, element segment or function that can run (one something calls, refers to, exports or starts with) reads it, so the store has no effect, as for an unused private property whose getter nothing calls. A store of a computed value stays |
 
 **Class and interface ids.** The Kotlin compiler numbers classes and interfaces with 64-bit ids
 that change for many of them when any class is added or renamed: renaming one property of an

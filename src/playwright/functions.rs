@@ -20,6 +20,18 @@
 //! own to name it, so a change from one interface to another in an `is` check goes unseen unless
 //! something else in the body changes with it.
 //!
+//! Two things that cannot change what a test sees are left out of a key:
+//!
+//! - The text of a string literal passed straight to Compose's source information calls
+//!   (`sourceInformation`, `sourceInformationMarkerStart`, `traceEventStart`): it holds source
+//!   lines and offsets for tooling and tracing, so an edit above a function shifts it without
+//!   changing what the function does.
+//! - A constant stored in a global nothing reads: it is not imported or exported, and no
+//!   initializer, element segment or function that can run (one something calls, refers to,
+//!   exports or starts with) reads it, so the store has no effect (an unused private property,
+//!   whose getter nothing calls). Only a constant operand (or a string literal) is dropped with the
+//!   store; a store of anything computed stays.
+//!
 //! The function's own type is part of its key. Locals, labels, struct fields, alignments,
 //! offsets, tables, element segments and other constants stay as they are: they say what the
 //! code does, not where something else landed. A reference with nothing stable to say what it
@@ -38,13 +50,14 @@
 //! too; the build files that pin it are watched as files.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use anyhow::Result;
 use wasmparser::{
-    BinaryReader, CodeSectionReader, DataSectionReader, FunctionBody, FunctionSectionReader,
-    GlobalSectionReader, ImportSectionReader, Name, NameSectionReader, Operator, TypeRef,
+    BinaryReader, CodeSectionReader, DataSectionReader, ElementItems, ElementSectionReader,
+    ExportSectionReader, ExternalKind, FunctionBody, FunctionSectionReader, GlobalSectionReader,
+    ImportSectionReader, Name, NameSectionReader, Operator, OperatorsReader, TypeRef,
     TypeSectionReader,
 };
 
@@ -64,6 +77,8 @@ pub struct Functions {
     global_names: HashMap<u32, String>,
     tag_names: HashMap<u32, String>,
     data: Vec<String>,
+    /// Globals something can read: imported, exported, or read by a `global.get` anywhere.
+    read_globals: HashSet<u32>,
     /// Class and interface ids, and what stands for them in a key.
     type_ids: HashMap<i64, String>,
     /// The stable name of every function that has one, and the function it names.
@@ -95,6 +110,10 @@ impl Functions {
         let mut function_names: HashMap<u32, String> = HashMap::new();
         // Per defined global: the ids its initializer lists, and the class id it carries.
         let mut global_ids: Vec<(u32, Vec<i64>, Option<i64>)> = Vec::new();
+        // What is read or called from outside any function body, and per body what it reads and calls.
+        let mut roots = Refs::default();
+        let mut body_refs: Vec<Refs> = Vec::new();
+        let mut start = None;
         for section in super::wasm::sections(&wasm)? {
             let contents = &wasm[section.contents.clone()];
             let reader = || BinaryReader::new(contents, section.contents.start as u64);
@@ -110,6 +129,7 @@ impl Functions {
                                 imported += 1;
                             }
                             TypeRef::Global(_) => {
+                                roots.globals.insert(globals);
                                 global_names.insert(globals, without_checkout_paths(&name));
                                 globals += 1;
                             }
@@ -136,19 +156,54 @@ impl Functions {
                 }
                 6 => {
                     for global in GlobalSectionReader::new(reader())? {
-                        let (listed, own) = ids_of(global?.init_expr.get_operators_reader())?;
+                        let init = global?.init_expr;
+                        roots.add(init.get_operators_reader())?;
+                        let (listed, own) = ids_of(init.get_operators_reader())?;
                         if !listed.is_empty() || own.is_some() {
                             global_ids.push((globals, listed, own));
                         }
                         globals += 1;
                     }
                 }
+                7 => {
+                    for export in ExportSectionReader::new(reader())? {
+                        let export = export?;
+                        match export.kind {
+                            ExternalKind::Global => roots.globals.insert(export.index),
+                            ExternalKind::Func | ExternalKind::FuncExact => {
+                                roots.functions.insert(export.index)
+                            }
+                            _ => false,
+                        };
+                    }
+                }
+                9 => {
+                    for element in ElementSectionReader::new(reader())? {
+                        match element?.items {
+                            ElementItems::Functions(functions) => {
+                                for function in functions {
+                                    roots.functions.insert(function?);
+                                }
+                            }
+                            ElementItems::Expressions(_, exprs) => {
+                                for expr in exprs {
+                                    roots.add(expr?.get_operators_reader())?;
+                                }
+                            }
+                        }
+                    }
+                }
                 10 => {
                     for body in CodeSectionReader::new(reader())? {
-                        let range = body?.range();
+                        let body = body?;
+                        let mut refs = Refs::default();
+                        refs.add(body.get_operators_reader()?)?;
+                        body_refs.push(refs);
+                        let range = body.range();
                         bodies.push(range.start as usize..range.end as usize);
                     }
                 }
+                8 => start = Some(reader().read_var_u32()?),
                 11 => {
                     for segment in DataSectionReader::new(reader())? {
                         data.push(of_bytes(segment?.data));
@@ -186,6 +241,18 @@ impl Functions {
                 *slot = Some(name);
             }
         }
+        // A function nothing calls or refers to never runs, so what it reads does not count.
+        let mut called = roots.functions.clone();
+        called.extend(start);
+        for refs in &body_refs {
+            called.extend(&refs.functions);
+        }
+        let mut read_globals = roots.globals;
+        for (i, refs) in body_refs.iter().enumerate() {
+            if called.contains(&(imported + i as u32)) {
+                read_globals.extend(&refs.globals);
+            }
+        }
         let type_names = type_labels(&type_texts, &type_names);
         let mut type_ids = HashMap::new();
         for (global, listed, own) in global_ids {
@@ -215,6 +282,7 @@ impl Functions {
             global_names,
             tag_names,
             data,
+            read_globals,
             type_ids,
             by_key: HashMap::new(),
             keys: Vec::new(),
@@ -343,6 +411,47 @@ impl Functions {
             {
                 *id = "I32Const { string literal id }".to_string();
             }
+            // Source lines and offsets for tooling, passed straight to Compose.
+            if SOURCE_INFORMATION
+                .iter()
+                .any(|f| line == format!("Call {{ function_index: fn {f} }}"))
+                && let [.., literal, made] = lines.as_mut_slice()
+                && made.starts_with("Call { function_index: fn _stringLiteral")
+                && literal.starts_with("GlobalGet ")
+            {
+                *literal = "GlobalGet { source information }".to_string();
+            }
+            // A constant stored where nothing reads it.
+            if let Operator::GlobalSet { global_index } = op
+                && !self.read_globals.contains(&global_index)
+            {
+                let constant = |l: &String| {
+                    [
+                        "I32Const ",
+                        "I64Const ",
+                        "F32Const ",
+                        "F64Const ",
+                        "RefNull ",
+                    ]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+                };
+                match lines.as_slice() {
+                    [.., id, literal, made]
+                        if made.starts_with("Call { function_index: fn _stringLiteral")
+                            && literal.starts_with("GlobalGet ")
+                            && id == "I32Const { string literal id }" =>
+                    {
+                        lines.truncate(lines.len() - 3);
+                        continue;
+                    }
+                    [.., value] if constant(value) => {
+                        lines.pop();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let line = match op {
                 Operator::I64Const { value } => match self.type_ids.get(&value) {
                     Some(id) => format!("I64Const {{ {id} id }}"),
@@ -418,6 +527,39 @@ impl Functions {
         }
         out.push_str(rest);
         out
+    }
+}
+
+/// Compose runtime calls whose last argument is source information: positions for tooling.
+const SOURCE_INFORMATION: [&str; 3] = [
+    "androidx.compose.runtime.sourceInformation",
+    "androidx.compose.runtime.sourceInformationMarkerStart",
+    "androidx.compose.runtime.traceEventStart",
+];
+
+/// The globals and functions some code reads or refers to.
+#[derive(Default)]
+struct Refs {
+    globals: HashSet<u32>,
+    functions: HashSet<u32>,
+}
+
+impl Refs {
+    fn add(&mut self, mut operators: OperatorsReader) -> Result<()> {
+        while !operators.eof() {
+            match operators.read()? {
+                Operator::GlobalGet { global_index } => {
+                    self.globals.insert(global_index);
+                }
+                Operator::Call { function_index }
+                | Operator::ReturnCall { function_index }
+                | Operator::RefFunc { function_index } => {
+                    self.functions.insert(function_index);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -667,6 +809,64 @@ mod tests {
         };
         assert_eq!(key(3, 0), key(9, 0));
         assert_ne!(key(3, 0), key(3, 1));
+    }
+
+    #[test]
+    fn source_information_passed_to_compose_is_left_out() {
+        let key = |global: u8, callee: u8| {
+            // i32.const 0; global.get <global>; call _stringLiteralJsString; call <callee>
+            let main = body(&[0x41, 0x00, 0x23, global, 0x10, 0x00, 0x10, callee]);
+            let functions = [
+                ("_stringLiteralJsString", body(&[0x01])),
+                ("androidx.compose.runtime.sourceInformation", body(&[0x01])),
+                ("app.show", body(&[0x01])),
+                ("app.main", main),
+            ];
+            read(module_with(
+                &functions,
+                &["'C(main)1@20L5", "'C(main)3@42L5"],
+            ))
+            .hash_of("app.main")
+            .unwrap()
+        };
+        assert_eq!(key(0, 1), key(1, 1));
+        // The same literal passed to anything else is what the code does.
+        assert_ne!(key(0, 2), key(1, 2));
+    }
+
+    #[test]
+    fn a_constant_stored_where_nothing_reads_it_is_left_out() {
+        // `app.init` runs `<store>`; `app.getter` reads global 0; `app.main` calls the getter
+        // when `called`.
+        let key = |store: &[u8], called: bool| {
+            let mut init = store.to_vec();
+            init.push(0x01);
+            let main: &[u8] = if called { &[0x10, 0x01] } else { &[0x01] };
+            let functions = [
+                ("app.init", body(&init)),
+                ("app.getter", body(&[0x23, 0x00, 0x1a])),
+                ("app.main", body(main)),
+                ("_stringLiteralJsString", body(&[0x01])),
+            ];
+            read(module_with(&functions, &["app.unused", "'text"]))
+                .hash_of("app.init")
+                .unwrap()
+        };
+        let none = key(&[], false);
+        // i32.const 7; global.set 0
+        assert_eq!(key(&[0x41, 0x07, 0x24, 0x00], false), none);
+        // A string literal: i32.const 0; global.get 1; call _stringLiteralJsString; global.set 0
+        assert_eq!(
+            key(&[0x41, 0x00, 0x23, 0x01, 0x10, 0x03, 0x24, 0x00], false),
+            none
+        );
+        // A computed value stays: i32.const 1; i32.const 2; i32.add; global.set 0
+        assert_ne!(
+            key(&[0x41, 0x01, 0x41, 0x02, 0x6a, 0x24, 0x00], false),
+            none
+        );
+        // Once something that can run reads the global, the store counts.
+        assert_ne!(key(&[0x41, 0x07, 0x24, 0x00], true), key(&[], true));
     }
 
     #[test]
