@@ -3,7 +3,8 @@
 //! The agent (`watch/agent`) is started with the server, with `requests=<header>` in its
 //! options: every request that carries the header has what its thread runs noted under the
 //! test the header names, and everything else (the start, background work, requests that name
-//! no test) under `unattributed`. Its windows are `w test <id>` and `w unattributed`, written
+//! no test) under `unattributed`, except what ran before the first request came, which is the
+//! start (`w start`). Its windows are `w test <id>`, `w start` and `w unattributed`, written
 //! again every few seconds with what is new; see `windows` for the lines.
 //!
 //! `record` reads one or more recordings (a directory of windows each), joins each test's
@@ -11,7 +12,8 @@
 //! declaration, the outline of its class, and the migrations: what the backend was then.
 //! `select` reads the same from the backend as it is now and names the tests whose observed
 //! code or SQL changed. A change to what `unattributed` saw counts for every test, until it is
-//! told apart.
+//! told apart. A change to what the start saw is shown by any test that drives the backend:
+//! it sets `smoke`, for the caller's smoke tests, not `all`.
 //!
 //! With `jobs=<pattern>` in its options the agent keeps apart what a declared scheduled job ran
 //! outside any request (`w job <class>`). Given the graph, `select` charges a change there to the
@@ -118,11 +120,12 @@ impl Seen {
 }
 
 /// One run: test id -> what its requests saw, job class -> what it ran outside any request,
-/// and the unattributed bucket.
+/// what ran before the first request, and the unattributed bucket.
 #[derive(Default, Debug)]
 pub struct Run {
     pub tests: BTreeMap<String, Seen>,
     pub jobs: BTreeMap<String, Seen>,
+    pub start: Seen,
     pub unattributed: Seen,
     /// Lines that say the watching missed something (`!`, `j blind`).
     pub problems: BTreeSet<String>,
@@ -157,6 +160,8 @@ pub fn parse_windows(text: &str, run: &mut Run) {
             run.tests.entry(test.to_string()).or_default()
         } else if let Some(job) = label.strip_prefix("job ") {
             run.jobs.entry(job.to_string()).or_default()
+        } else if label == "start" {
+            &mut run.start
         } else {
             &mut run.unattributed
         };
@@ -259,6 +264,9 @@ pub struct Observation {
     /// Job class (`a/b/C`) -> what it ran outside any request.
     #[serde(default)]
     jobs: BTreeMap<String, Seen>,
+    /// What ran before the first request (the application starting).
+    #[serde(default)]
+    start: Seen,
     unattributed: Seen,
     fingerprints: Fingerprints,
     migrations: Vec<Migration>,
@@ -281,6 +289,7 @@ impl Observation {
         let drift = drift(&runs);
         let mut tests: BTreeMap<String, Seen> = BTreeMap::new();
         let mut jobs: BTreeMap<String, Seen> = BTreeMap::new();
+        let mut start = Seen::default();
         let mut unattributed = Seen::default();
         let mut problems = BTreeSet::new();
         for run in &runs {
@@ -290,19 +299,21 @@ impl Observation {
             for (job, seen) in &run.jobs {
                 jobs.entry(job.clone()).or_default().join(seen);
             }
+            start.join(&run.start);
             unattributed.join(&run.unattributed);
             problems.extend(run.problems.iter().cloned());
         }
         let all = tests
             .values()
             .chain(jobs.values())
-            .chain([&unattributed])
+            .chain([&start, &unattributed])
             .flat_map(|seen| &seen.methods);
         let fingerprints = fingerprints(classes, all)?;
         Ok(Observation {
             recordings: runs.len(),
             tests,
             jobs,
+            start,
             unattributed,
             fingerprints,
             migrations,
@@ -331,6 +342,10 @@ impl Observation {
                     .collect::<BTreeSet<_>>().len(),
                 "sql": self.unattributed.sql,
             },
+            "start": {
+                "methods": self.start.methods.len(),
+                "sql": self.start.sql,
+            },
             "jobs": self.jobs.iter()
                 .map(|(job, seen)| (job, serde_json::json!({
                     "methods": seen.methods.len(),
@@ -353,7 +368,7 @@ impl Observation {
             .tests
             .values()
             .chain(self.jobs.values())
-            .chain([&self.unattributed])
+            .chain([&self.start, &self.unattributed])
             .flat_map(|seen| &seen.methods);
         let now = fingerprints(classes, all)?;
         let before = sql::Migrations::read(self.migrations.clone());
@@ -381,17 +396,21 @@ impl Observation {
             jobs.contains_key(outer).then(|| outer.to_string())
         };
         let mut rest = self.unattributed.clone();
+        let mut start = self.start.clone();
         let mut job_seen = self.jobs.clone();
-        for method in &self.unattributed.methods {
-            if let Some(job) = job_class(method) {
-                rest.methods.remove(method);
-                job_seen
-                    .entry(job)
-                    .or_default()
-                    .methods
-                    .insert(method.clone());
+        for (bucket, from) in [(&mut rest, &self.unattributed), (&mut start, &self.start)] {
+            for method in &from.methods {
+                if let Some(job) = job_class(method) {
+                    bucket.methods.remove(method);
+                    job_seen
+                        .entry(job)
+                        .or_default()
+                        .methods
+                        .insert(method.clone());
+                }
             }
         }
+        let start = changed(&start);
         let mut unattributed = changed(&rest);
         let mut tests: BTreeMap<String, Vec<String>> = self
             .tests
@@ -425,6 +444,8 @@ impl Observation {
         Ok(Selection {
             all: !unattributed.is_empty(),
             unattributed,
+            smoke: !start.is_empty(),
+            start,
             jobs: changed_jobs,
             specs,
             tests,
@@ -439,6 +460,10 @@ pub struct Selection {
     /// selected.
     pub all: bool,
     pub unattributed: Vec<String>,
+    /// What ran before the first request changed: the backend may no longer start, which any
+    /// test shows, so the caller's smoke tests are selected.
+    pub smoke: bool,
+    pub start: Vec<String>,
     /// Job class -> what changed in what it ran; the specs linking its graph node are selected
     /// (as `<spec>::` below).
     pub jobs: BTreeMap<String, Vec<String>>,
@@ -612,6 +637,7 @@ mod tests {
                 .map(|(t, m, s)| (t.to_string(), seen(m, s)))
                 .collect(),
             jobs: BTreeMap::new(),
+            start: Seen::default(),
             unattributed: seen(unattributed, &[]),
             fingerprints,
             migrations: vec![(
@@ -749,6 +775,33 @@ mod tests {
             s.unattributed,
             vec!["job x/SweepJob: method x/A#a()V".to_string()]
         );
+    }
+
+    #[test]
+    fn a_change_to_what_ran_before_the_first_request_selects_the_smoke_tests_not_every_test() {
+        let r = run("w start\nm x/A#a()V\nt *\nw unattributed\nm x/A#b()V\nw start\nT users");
+        assert_eq!(r.start.methods, BTreeSet::from(["x/A#a()V".to_string()]));
+        assert_eq!(
+            r.start.sql,
+            BTreeSet::from(["t *".to_string(), "T users".to_string()])
+        );
+        let mut o = observation(&[("s.ts::a", &[], &["T users"])], &[]);
+        o.start = r.start;
+        let mut migrations = o.migrations.clone();
+        migrations.push((
+            "V2__b.sql".into(),
+            "2".into(),
+            Some("ALTER TABLE exercise ADD COLUMN x int;".into()),
+        ));
+        let s = o.select(&[], migrations, &BTreeMap::new()).unwrap();
+        assert!(!s.all && s.smoke, "{s:?}");
+        assert_eq!(s.start, vec!["migrations".to_string()]);
+        assert!(s.tests.is_empty(), "{s:?}");
+
+        o.unattributed.sql.insert("t *".into());
+        let mut migrations = o.migrations.clone();
+        migrations.push(("V2__b.sql".into(), "2".into(), Some("DROP TABLE x;".into())));
+        assert!(o.select(&[], migrations, &BTreeMap::new()).unwrap().all);
     }
 
     #[test]

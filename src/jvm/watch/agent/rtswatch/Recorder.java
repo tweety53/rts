@@ -30,8 +30,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * which tables it works with, and so which database migrations can matter to it.
  *
  * A running server can be watched per request instead ({@link #request}): what a request's
- * thread runs is noted under the test the request names, and everything else (the start,
- * background work, requests naming no test) in the window that stays open. Work outside any
+ * thread runs is noted under the test the request names, what ran before the first request
+ * came under {@code start}, and everything else (background work, requests naming no test) in
+ * the window that stays open. Work outside any
  * request under a method of a declared scheduled job ({@link #jobs}) is noted under that job.
  */
 public final class Recorder {
@@ -70,6 +71,8 @@ public final class Recorder {
     private static volatile boolean sqlSeen;
     private static Writer out;
     private static volatile String label = "gap";
+    /** In requests mode: whether a request has come, which ends the window {@code start}. */
+    private static volatile boolean started;
 
     private Recorder() {}
 
@@ -170,12 +173,12 @@ public final class Recorder {
     }
 
     /**
-     * Watches per request from now on: the window that stays open is labelled
-     * {@code unattributed}, and is written out with every test's requests every few seconds,
+     * Watches per request from now on: the window that stays open is labelled {@code start}
+     * until the first request comes and {@code unattributed} after, and is written out with every test's requests every few seconds,
      * so that a server stopped without its shutdown hooks loses little.
      */
     static void requests() {
-        label = "unattributed";
+        label = "start";
         Thread flusher = new Thread(() -> {
             while (true) {
                 try {
@@ -183,7 +186,7 @@ public final class Recorder {
                 } catch (InterruptedException e) {
                     return;
                 }
-                cut("unattributed");
+                cut(null);
             }
         }, "rtswatch-flush");
         flusher.setDaemon(true);
@@ -196,6 +199,9 @@ public final class Recorder {
      * thread runs until its next request is that test's.
      */
     public static void request(String test) {
+        if (!started) {
+            started();
+        }
         if (test == null || test.isEmpty()) {
             CURRENT.remove();
             return;
@@ -207,6 +213,14 @@ public final class Recorder {
             id = test;
         }
         CURRENT.set(TESTS.computeIfAbsent(id.replace('\n', ' '), key -> new Bucket()));
+    }
+
+    /** Ends the start: what was not noted before the first request is {@code unattributed}. */
+    private static synchronized void started() {
+        if (!started) {
+            cut("unattributed");
+            started = true;
+        }
     }
 
     static synchronized void open(String path) throws IOException {
@@ -512,7 +526,10 @@ public final class Recorder {
         }
     }
 
-    /** Ends the current window and starts one labelled {@code next}; writes every test's requests. */
+    /**
+     * Ends the current window and starts one labelled {@code next} (null: the same label again);
+     * writes every test's requests.
+     */
     public static synchronized void cut(String next) {
         try {
             WINDOW.write(label, TESTS.isEmpty());
@@ -526,7 +543,9 @@ public final class Recorder {
         } catch (IOException e) {
             throw new IllegalStateException("rtswatch cannot write its windows", e);
         }
-        label = next;
+        if (next != null) {
+            label = next;
+        }
     }
 
     /** Renames the window that is open. */
