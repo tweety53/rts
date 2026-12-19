@@ -88,14 +88,10 @@ struct HitFile {
     titles: Vec<String>,
     /// The instrumented app was served: the test loaded the build rts instrumented.
     served: bool,
-    /// Every slot the test's pages ran.
-    slots: Vec<u32>,
-    /// The slots run before the app landed (a `screen_*` tag went live), and after. Absent from
-    /// files of a fixture that does not tell them apart: then all of it counts as after.
-    #[serde(default)]
-    startup: Option<Vec<u32>>,
-    #[serde(default)]
-    body: Option<Vec<u32>>,
+    /// The slots the test's pages ran before the app landed (a `screen_*` tag went live), and
+    /// after.
+    startup: Vec<u32>,
+    body: Vec<u32>,
 }
 
 /// What a test's pages ran of the app: before they landed (`startup`) and after (`body`). A
@@ -126,13 +122,8 @@ pub fn hits(dir: &Path) -> Result<HashMap<String, Ran>> {
             let ran = out
                 .entry(unit_name(&hit.project, &hit.file, &hit.titles))
                 .or_default();
-            match (hit.startup, hit.body) {
-                (Some(startup), Some(body)) => {
-                    ran.startup.extend(startup);
-                    ran.body.extend(body);
-                }
-                _ => ran.body.extend(hit.slots),
-            }
+            ran.startup.extend(hit.startup);
+            ran.body.extend(hit.body);
         }
     }
     Ok(out)
@@ -201,7 +192,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, served: bool, slots: &str| {
             let text = format!(
-                r#"{{"project":"p","file":"tests/a.spec.ts","titles":["g","{name}"],"served":{served},"slots":{slots}}}"#
+                r#"{{"project":"p","file":"tests/a.spec.ts","titles":["g","{name}"],"served":{served},"startup":[],"body":{slots}}}"#
             );
             fs::write(dir.path().join(format!("{name}-{slots}.json")), text).unwrap();
         };
@@ -210,13 +201,12 @@ mod tests {
         write("api", false, "[]");
         fs::write(
             dir.path().join("w-0.json"),
-            r#"{"project":"p","file":"tests/a.spec.ts","titles":["g","w"],"served":true,"slots":[1,2,3],"startup":[1,2],"body":[2,3]}"#,
+            r#"{"project":"p","file":"tests/a.spec.ts","titles":["g","w"],"served":true,"startup":[1,2],"body":[2,3]}"#,
         )
         .unwrap();
         fs::write(dir.path().join("notes.txt"), "not a hit file").unwrap();
         let hits = hits(dir.path()).unwrap();
         assert_eq!(hits.len(), 2);
-        // A file without windows counts all it ran as after landing.
         let t = &hits["[p] › tests/a.spec.ts › g › t"];
         assert!(t.startup.is_empty());
         assert_eq!(t.body.iter().copied().collect::<Vec<_>>(), [1, 2, 5]);
