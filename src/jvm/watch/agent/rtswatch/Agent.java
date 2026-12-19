@@ -21,7 +21,9 @@ import java.util.function.ToIntFunction;
  * The argument is a file of lines: {@code out=<directory for the windows>}, one
  * {@code dir=<class directory>} for each directory whose classes are watched, and
  * {@code root=<directory>} for where the project is. With {@code requests=<header>} a server is
- * watched per request, by the test the header names (see {@link Recorder#request}).
+ * watched per request, by the test the header names (see {@link Recorder#request}); with
+ * {@code jobs=<pattern>}, what scheduled job classes run outside any request is kept per job
+ * (see {@link Recorder#jobs}).
  */
 public final class Agent {
     private Agent() {}
@@ -41,6 +43,8 @@ public final class Agent {
                 Recorder.project(root);
             } else if (line.startsWith("requests=")) {
                 header = line.substring(9);
+            } else if (line.startsWith("jobs=")) {
+                Recorder.jobs(line.substring(5));
             }
         }
         String jvm = ManagementFactory.getRuntimeMXBean().getName().replaceAll("[^0-9A-Za-z]", "_");
