@@ -5,6 +5,7 @@
 //! starts the whole application is also watched running, and one with a container of its own
 //! for the SQL it sends: see `windows`.
 
+pub mod backend;
 mod classfile;
 mod gradle;
 mod junit;

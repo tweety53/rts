@@ -28,11 +28,19 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * The SQL a window sends to a database is noted by the names in it ({@link #sql}): they say
  * which tables it works with, and so which database migrations can matter to it.
+ *
+ * A running server can be watched per request instead ({@link #request}): what a request's
+ * thread runs is noted under the test the request names, and everything else (the start,
+ * background work, requests naming no test) in the window that stays open.
  */
 public final class Recorder {
     private static final int CHUNK = 1 << 12;
-    private static final boolean[][] SEEN = new boolean[1 << 12][];
-    private static final boolean[][] MAPPED = new boolean[1 << 12][];
+    /** What the open window saw; in requests mode, what no request naming a test saw. */
+    private static final Bucket WINDOW = new Bucket();
+    /** In requests mode: test -> what requests naming it saw. */
+    private static final Map<String, Bucket> TESTS = new ConcurrentHashMap<>();
+    /** What the thread's current request names, or null. */
+    private static final ThreadLocal<Bucket> CURRENT = new ThreadLocal<>();
     private static final List<String> NAMES = new ArrayList<>();
     private static final Map<String, Integer> IDS = new HashMap<>();
     /** A method a framework picked, with the class of the object it is for: its number or -1. */
@@ -42,9 +50,6 @@ public final class Recorder {
     private static final int STATEMENTS_KEPT = 20000;
     /** Words that say a statement changes or removes what is there, wherever they stand in it. */
     private static final List<String> CHANGES = Arrays.asList("update", "delete", "truncate", "merge", "drop", "alter");
-    /** The statements the open window has sent so far, and the lines for what they name. */
-    private static final Set<String> SENT = ConcurrentHashMap.newKeySet();
-    private static final Set<String> NAMED = ConcurrentHashMap.newKeySet();
     /** First words of statements that ask a database what it holds. */
     private static final List<String> ASKS = Arrays.asList("show", "describe", "desc", "pragma");
     /** The line that stands for every name there is. */
@@ -59,6 +64,109 @@ public final class Recorder {
 
     private Recorder() {}
 
+    /** What one window, or one test's requests, saw. */
+    private static final class Bucket {
+        final boolean[][] seen = new boolean[1 << 12][];
+        final boolean[][] mapped = new boolean[1 << 12][];
+        /** The statements sent so far, and the lines for what they name. */
+        final Set<String> sent = ConcurrentHashMap.newKeySet();
+        final Set<String> named = ConcurrentHashMap.newKeySet();
+
+        void mark(boolean[][] marks, int id) {
+            boolean[] chunk = marks[id >> 12];
+            if (chunk == null) {
+                synchronized (this) {
+                    chunk = marks[id >> 12];
+                    if (chunk == null) {
+                        chunk = new boolean[CHUNK];
+                        marks[id >> 12] = chunk;
+                    }
+                }
+            }
+            if (!chunk[id & (CHUNK - 1)]) {
+                chunk[id & (CHUNK - 1)] = true;
+            }
+        }
+
+        /**
+         * Writes the window out under {@code label} and forgets it. A test's requests that saw
+         * nothing new since the last time are not written again.
+         */
+        void write(String label, boolean always) throws IOException {
+            StringBuilder lines = new StringBuilder();
+            for (int id = 0; id < NAMES.size(); id++) {
+                if (take(seen, id)) {
+                    lines.append("m ").append(NAMES.get(id)).append('\n');
+                }
+                if (take(mapped, id)) {
+                    lines.append("r ").append(NAMES.get(id)).append('\n');
+                }
+            }
+            for (String line : new TreeSet<>(named)) {
+                lines.append(line).append('\n');
+            }
+            named.clear();
+            sent.clear();
+            if (always || lines.length() > 0) {
+                out.write("w " + label + "\n" + lines);
+            }
+        }
+
+        private static boolean take(boolean[][] marks, int id) {
+            boolean[] chunk = marks[id >> 12];
+            if (chunk == null || !chunk[id & (CHUNK - 1)]) {
+                return false;
+            }
+            chunk[id & (CHUNK - 1)] = false;
+            return true;
+        }
+    }
+
+    private static Bucket current() {
+        Bucket bucket = CURRENT.get();
+        return bucket == null ? WINDOW : bucket;
+    }
+
+    /**
+     * Watches per request from now on: the window that stays open is labelled
+     * {@code unattributed}, and is written out with every test's requests every few seconds,
+     * so that a server stopped without its shutdown hooks loses little.
+     */
+    static void requests() {
+        label = "unattributed";
+        Thread flusher = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(5000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                cut("unattributed");
+            }
+        }, "rtswatch-flush");
+        flusher.setDaemon(true);
+        flusher.start();
+    }
+
+    /**
+     * Called as a server starts on a request, with the value of the header naming the test
+     * that sent it ({@code encodeURIComponent} of the test's id), or null. Everything the
+     * thread runs until its next request is that test's.
+     */
+    public static void request(String test) {
+        if (test == null || test.isEmpty()) {
+            CURRENT.remove();
+            return;
+        }
+        String id;
+        try {
+            id = java.net.URLDecoder.decode(test, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            id = test;
+        }
+        CURRENT.set(TESTS.computeIfAbsent(id.replace('\n', ' '), key -> new Bucket()));
+    }
+
     static synchronized void open(String path) throws IOException {
         out = new BufferedWriter(
                 new OutputStreamWriter(new FileOutputStream(path, true), StandardCharsets.UTF_8));
@@ -68,12 +176,8 @@ public final class Recorder {
     /** Gives a method its number. Called before the class that holds it can run. */
     public static synchronized int register(String method) {
         int id = NAMES.size();
-        if (id >> 12 >= SEEN.length) {
+        if (id >> 12 >= WINDOW.seen.length) {
             throw new IllegalStateException("too many methods to watch");
-        }
-        if (SEEN[id >> 12] == null) {
-            SEEN[id >> 12] = new boolean[CHUNK];
-            MAPPED[id >> 12] = new boolean[CHUNK];
         }
         NAMES.add(method);
         IDS.put(method, id);
@@ -82,10 +186,8 @@ public final class Recorder {
 
     /** Called at the entry of every watched method. */
     public static void hit(int id) {
-        boolean[] chunk = SEEN[id >> 12];
-        if (!chunk[id & (CHUNK - 1)]) {
-            chunk[id & (CHUNK - 1)] = true;
-        }
+        Bucket bucket = current();
+        bucket.mark(bucket.seen, id);
     }
 
     /** Called when a proxy passes a call on towards {@code method} of {@code target}. */
@@ -99,8 +201,9 @@ public final class Recorder {
     /** Called when a web request has been mapped to {@code method}. */
     public static void mapped(Method method) {
         int id = number(method, null);
-        if (id >= 0 && !MAPPED[id >> 12][id & (CHUNK - 1)]) {
-            MAPPED[id >> 12][id & (CHUNK - 1)] = true;
+        if (id >= 0) {
+            Bucket bucket = current();
+            bucket.mark(bucket.mapped, id);
         }
     }
 
@@ -148,7 +251,8 @@ public final class Recorder {
      * as such ({@code t ~users}).
      */
     public static void sql(String statement) {
-        if (statement == null || SENT.contains(statement)) {
+        Bucket bucket = current();
+        if (statement == null || bucket.sent.contains(statement)) {
             return;
         }
         if (!sqlSeen) {
@@ -156,7 +260,7 @@ public final class Recorder {
             note("j sql");
         }
         StackTraceElement[] stack = new Throwable().getStackTrace();
-        if (byATool(stack)) {
+        if (byATool(stack, bucket)) {
             return;
         }
         // Above this method: the class that was handed the statement, then whoever handed it.
@@ -172,12 +276,12 @@ public final class Recorder {
         }
         if (forTheProject()) {
             // Whoever else sends it in this window adds nothing.
-            SENT.add(statement);
-            NAMED.addAll(Arrays.asList(lines));
+            bucket.sent.add(statement);
+            bucket.named.addAll(Arrays.asList(lines));
             return;
         }
         for (String line : lines) {
-            NAMED.add(line.substring(0, 2) + ALONE + line.substring(2));
+            bucket.named.add(line.substring(0, 2) + ALONE + line.substring(2));
         }
     }
 
@@ -186,10 +290,11 @@ public final class Recorder {
      * answer can depend on anything a migration does.
      */
     public static void catalog() {
-        if (NAMED.contains(EVERYTHING) || byATool(new Throwable().getStackTrace())) {
+        Bucket bucket = current();
+        if (bucket.named.contains(EVERYTHING) || byATool(new Throwable().getStackTrace(), bucket)) {
             return;
         }
-        NAMED.add(forTheProject() ? EVERYTHING : "t " + ALONE + "*");
+        bucket.named.add(forTheProject() ? EVERYTHING : "t " + ALONE + "*");
     }
 
     /**
@@ -213,11 +318,11 @@ public final class Recorder {
     }
 
     /** Whether a migration tool is at work, which the window is noted for. */
-    private static boolean byATool(StackTraceElement[] stack) {
+    private static boolean byATool(StackTraceElement[] stack, Bucket bucket) {
         for (StackTraceElement frame : stack) {
             String from = frame.getClassName();
             if (from.startsWith("org.flywaydb.") || from.startsWith("liquibase.")) {
-                NAMED.add("x migrated");
+                bucket.named.add("x migrated");
                 return true;
             }
         }
@@ -306,6 +411,14 @@ public final class Recorder {
         if (root == null || source == null || source.getLocation() == null) {
             return false;
         }
+        String location = source.getLocation().toString();
+        // A part of an archive, as Spring Boot loads its application: the archive's path.
+        for (String archive : new String[] {"jar:nested:", "jar:file:"}) {
+            if (location.startsWith(archive)) {
+                return java.net.URLDecoder.decode(location.substring(archive.length()), StandardCharsets.UTF_8)
+                        .startsWith(root);
+            }
+        }
         try {
             String from = new java.io.File(source.getLocation().toURI()).getCanonicalPath();
             return from.startsWith(root);
@@ -345,27 +458,13 @@ public final class Recorder {
         }
     }
 
-    /** Ends the current window and starts one labelled {@code next}. */
+    /** Ends the current window and starts one labelled {@code next}; writes every test's requests. */
     public static synchronized void cut(String next) {
         try {
-            out.write("w " + label + "\n");
-            for (int id = 0; id < NAMES.size(); id++) {
-                boolean[] chunk = SEEN[id >> 12];
-                if (chunk[id & (CHUNK - 1)]) {
-                    chunk[id & (CHUNK - 1)] = false;
-                    out.write("m " + NAMES.get(id) + "\n");
-                }
-                boolean[] mapped = MAPPED[id >> 12];
-                if (mapped[id & (CHUNK - 1)]) {
-                    mapped[id & (CHUNK - 1)] = false;
-                    out.write("r " + NAMES.get(id) + "\n");
-                }
+            WINDOW.write(label, TESTS.isEmpty());
+            for (Map.Entry<String, Bucket> test : TESTS.entrySet()) {
+                test.getValue().write("test " + test.getKey(), false);
             }
-            for (String line : new TreeSet<>(NAMED)) {
-                out.write(line + "\n");
-            }
-            NAMED.clear();
-            SENT.clear();
             out.flush();
         } catch (IOException e) {
             throw new IllegalStateException("rtswatch cannot write its windows", e);

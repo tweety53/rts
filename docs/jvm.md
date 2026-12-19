@@ -350,3 +350,67 @@ Limits:
 - Environment variables the build does not set, and anything outside the repository that is
   not on the test class path, are not part of a key.
 - Granularity is the top-level test class; one stale method re-runs its class.
+
+## A backend driven from outside
+
+```sh
+rts backend record --windows RUN1 --windows RUN2 --classes build/classes/kotlin/main \
+  --migrations src/main/resources/db/migration --out observed.json
+rts backend select --observed observed.json --classes build/classes/kotlin/main \
+  --migrations src/main/resources/db/migration
+```
+
+Tests that drive a running server from outside (Playwright, through the gateway) are watched on
+the server itself. The same agent is started with the server, through the JVM's own options and
+nothing of the project:
+
+```sh
+JAVA_TOOL_OPTIONS="-javaagent:/path/rtswatch.jar=/path/options.txt" ./gradlew devStart ...
+```
+
+`options.txt` holds `out=` (where the windows go), `root=` (the project), a `dir=` per directory
+of compiled main classes, and `requests=x-rts-test`: the header each request names its test in
+(`encodeURIComponent` of the test's id, `<spec>::<title path>`). The jar is built from
+`src/jvm/watch/agent` with `javac` against ASM, the `rtswatch/impl` classes and ASM under
+`isolated/` and `Premain-Class: rtswatch.Agent`, as the Gradle build of [Watching](#watching)
+lays it out. Only the server needs it; any other JVM the variable reaches (Gradle's own) writes
+empty windows.
+
+Per request, Tomcat hands the header to the agent as it starts on the request
+(`CoyoteAdapter.service`), before any filter. Everything that request's thread then runs, and
+the SQL it sends, is the test's, until the thread's next request. The rest is `unattributed`:
+the start, scheduled and background work, work handed to another thread, and requests without
+the header. A suite that sends `<spec>::`, with no title, from outside any test (a `beforeAll`
+that signs users in) has those requests kept as the spec's own: what they ran selects every test
+of that spec.
+
+A page's service worker sends its own requests, which Playwright's routes do not see unless
+`PW_EXPERIMENTAL_SERVICE_WORKER_NETWORK_EVENTS=1` is set for the recording run; without it the
+app's requests through its service worker carry no header and land in `unattributed`. An app
+whose own server calls the backend (a server-rendered admin app) cannot pass the header on, and
+lands there too.
+
+The windows are written every five seconds, so a server stopped without its shutdown hooks
+loses little.
+
+`record` joins the recordings given: a test's methods and SQL are the union over them, since one
+run of a suite does not run all of a test's code every time (timing, caches, what the data
+holds). It keeps a fingerprint of each method seen (code and declaration), the outline of its
+class (fields, declarations seen from outside, constructors), and the migrations as they were.
+It prints how big `unattributed` is and the drift: for each recording, the share of the methods
+it saw a test run that no other recording saw that test run.
+
+`select` compares that with the classes and migrations as they are now. A test is selected when
+a method it ran changed or is gone, when the outline of a class it ran a method of changed, or
+when the migrations its SQL reaches changed (as in [Migrations](#migrations); what a library
+sent with no code of the project behind it, the ORM's check at the start, counts for no test).
+When any of that changed for `unattributed`, `all` is true: every test that drives the server
+is selected, until that bucket is told apart.
+
+Taken for granted, besides what [Full-context tests](#full-context-tests) takes for granted:
+
+- Each request is served on one thread, start to end (Spring MVC on Tomcat). Coroutines or
+  asynchronous handling move work to `unattributed`, which is safe and wide.
+- A change outside the compiled main classes and the migrations (settings files, the gateway,
+  a new class no test ran) is not seen here; it is left to the graph stack.
+- A test that was not observed is not selected: it is the caller's to run it.
