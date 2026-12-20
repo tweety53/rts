@@ -108,6 +108,10 @@ enum Command {
         /// Skip the build step; the build outputs on disk must already be current.
         #[arg(long)]
         no_prepare: bool,
+        /// Run exactly the units this file names (one per line, as `select --out` writes them),
+        /// stale or not, instead of the stale ones; record them the same way.
+        #[arg(long)]
+        units_from: Option<PathBuf>,
     },
     /// Build, then print which units are stale and why.
     Select {
@@ -194,13 +198,25 @@ fn closed_pipe(error: &anyhow::Error) -> bool {
 fn execute(stack: &dyn Stack, command: Command) -> Result<i32> {
     let scope = |store: &Store| store.scope.clone().unwrap_or_else(|| stack.default_scope());
     match command {
-        Command::Run { store, no_prepare } => {
+        Command::Run {
+            store,
+            no_prepare,
+            units_from,
+        } => {
+            let only = match &units_from {
+                Some(file) => Some(
+                    fs::read_to_string(file)
+                        .with_context(|| format!("reading {}", file.display()))?,
+                ),
+                None => None,
+            };
             // Prefixed, because the build tool's own output shares the stream.
             return engine::run(
                 stack,
                 &store.state,
                 &scope(&store),
                 !no_prepare,
+                only.as_deref(),
                 &mut |step| {
                     let _ = print(format_args!("rts: {step}"));
                 },

@@ -359,11 +359,17 @@ pub fn prepare_and_select(
 ///
 /// Every step reports through `emit`. Returns the exit code to finish with: the build or test
 /// tool's, or 0 when nothing needed to run.
+///
+/// With `only` (a filter file's text: one unit per line, `#` comments and blank
+/// lines skipped) exactly the units it names, stale or not, watched and recorded the same way.
+/// A selection made elsewhere (a graph over other repositories) runs through it so its green
+/// tests are still remembered with what they used. A line naming no unit is an error.
 pub fn run(
     stack: &dyn Stack,
     state_path: &Path,
     scope: &str,
     prepare: bool,
+    only: Option<&str>,
     emit: &mut dyn FnMut(Value),
 ) -> Result<i32> {
     let (analysis, stale) = match prepare_and_select(stack, state_path, scope, prepare)? {
@@ -371,6 +377,35 @@ pub fn run(
         Selected::Ready(analysis, stale) => (analysis, stale),
     };
     emit(report::selection(stack.name(), &*analysis, &stale, false));
+    let stale = match only {
+        None => stale,
+        Some(text) => {
+            let asked: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .collect();
+            let known = filter_units(&*analysis, text);
+            if let Some(line) = asked.iter().find(|l| !known.contains(**l)) {
+                bail!("{line:?} is not a unit of this run");
+            }
+            let mut before: HashMap<String, Stale> =
+                stale.into_iter().map(|s| (s.unit.clone(), s)).collect();
+            analysis
+                .units()
+                .iter()
+                .filter(|u| known.contains(*u))
+                .map(|u| {
+                    before.remove(u).unwrap_or_else(|| Stale {
+                        unit: u.clone(),
+                        kind: "asked",
+                        why: vec!["asked".to_string()],
+                        absent_before: false,
+                    })
+                })
+                .collect()
+        }
+    };
     if stale.is_empty() {
         return Ok(0);
     }
@@ -836,6 +871,7 @@ mod tests {
             &dir.path().join("state.json"),
             "s",
             true,
+            None,
             &mut |_| {},
         )
         .unwrap();
@@ -1126,10 +1162,10 @@ mod tests {
         };
         let mut out = Vec::new();
 
-        run(&stack, &path, "s", true, &mut |v| out.push(v)).unwrap();
+        run(&stack, &path, "s", true, None, &mut |v| out.push(v)).unwrap();
         set(&mut stack.analysis, "check s", "2");
-        run(&stack, &path, "s", true, &mut |v| out.push(v)).unwrap();
-        run(&stack, &path, "s", true, &mut |v| out.push(v)).unwrap();
+        run(&stack, &path, "s", true, None, &mut |v| out.push(v)).unwrap();
+        run(&stack, &path, "s", true, None, &mut |v| out.push(v)).unwrap();
 
         assert_eq!(stack.executed.borrow()[1..], [["a"]]);
         assert_eq!(out[2]["reasons"]["plain:check"], 1);
@@ -1150,7 +1186,7 @@ mod tests {
                 .collect(),
             ..stack(&[("a", true), ("b", true)])
         };
-        let go = |stack: &FakeStack| run(stack, &path, "s", true, &mut |_| {}).unwrap();
+        let go = |stack: &FakeStack| run(stack, &path, "s", true, None, &mut |_| {}).unwrap();
 
         go(&stack);
         stack.analysis.set("helper", "reach", "h2");
@@ -1214,11 +1250,11 @@ mod tests {
         let mut out = Vec::new();
 
         assert_eq!(
-            run(&stack, &state, "s", true, &mut |v| out.push(v)).unwrap(),
+            run(&stack, &state, "s", true, None, &mut |v| out.push(v)).unwrap(),
             0
         );
         assert_eq!(
-            run(&stack, &state, "s", true, &mut |v| out.push(v)).unwrap(),
+            run(&stack, &state, "s", true, None, &mut |v| out.push(v)).unwrap(),
             0
         );
 
@@ -1254,17 +1290,57 @@ mod tests {
         ]);
         let mut out = Vec::new();
 
-        run(&stack, &state, "s", true, &mut |v| out.push(v)).unwrap();
+        run(&stack, &state, "s", true, None, &mut |v| out.push(v)).unwrap();
         stack
             .analysis
             .world
             .as_mut()
             .unwrap()
             .insert("y".into(), "2".into());
-        run(&stack, &state, "s", true, &mut |v| out.push(v)).unwrap();
+        run(&stack, &state, "s", true, None, &mut |v| out.push(v)).unwrap();
 
         assert_eq!(stack.executed.borrow()[1], ["b"]);
         assert_eq!(out[2]["reasons"]["plain:inputs"], 1);
+    }
+
+    #[test]
+    fn the_loop_runs_exactly_the_units_it_is_given_fresh_or_not_and_records_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let stack = stack(&[("a", true), ("b", true)]);
+        let mut out = Vec::new();
+        run(&stack, &state, "s", true, None, &mut |v| out.push(v)).unwrap();
+
+        // `a` is fresh now; asked by name it runs anyway, and `b` (fresh, not asked) does not.
+        assert_eq!(
+            run(
+                &stack,
+                &state,
+                "s",
+                true,
+                Some("a\n# comment\n\n"),
+                &mut |v| out.push(v)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(stack.executed.borrow()[1], ["a"]);
+        assert_eq!(out[3]["green"], 1);
+
+        // Nothing asked: nothing runs, even with stale units.
+        assert_eq!(
+            run(&stack, &state, "s", true, Some(""), &mut |v| out.push(v)).unwrap(),
+            0
+        );
+        assert_eq!(stack.executed.borrow().len(), 2);
+
+        // A line naming no unit is refused before anything runs.
+        let err = run(&stack, &state, "s", true, Some("nope\n"), &mut |v| {
+            out.push(v)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("nope"), "{err}");
+        assert_eq!(stack.executed.borrow().len(), 2);
     }
 
     #[test]
@@ -1275,7 +1351,7 @@ mod tests {
 
         let failing = stack(&[("a", false), ("b", true)]);
         assert_eq!(
-            run(&failing, &state, "s", true, &mut |v| out.push(v)).unwrap(),
+            run(&failing, &state, "s", true, None, &mut |v| out.push(v)).unwrap(),
             1
         );
         assert_eq!(out[1]["failing"][0], "a");
@@ -1286,7 +1362,7 @@ mod tests {
 
         let fixed = stack(&[("a", true), ("b", true)]);
         assert_eq!(
-            run(&fixed, &state, "s", true, &mut |v| out.push(v)).unwrap(),
+            run(&fixed, &state, "s", true, None, &mut |v| out.push(v)).unwrap(),
             0
         );
         assert_eq!(*fixed.executed.borrow(), [["a", "helper"]]);
@@ -1318,7 +1394,7 @@ mod tests {
         assert_eq!(after, ["a"]);
 
         let mut out = Vec::new();
-        run(&stack, &state, "s", true, &mut |v| out.push(v)).unwrap();
+        run(&stack, &state, "s", true, None, &mut |v| out.push(v)).unwrap();
         assert_eq!(*stack.executed.borrow(), [["a"]]);
     }
 
@@ -1350,6 +1426,7 @@ mod tests {
                 &dir.path().join("state.json"),
                 "s",
                 true,
+                None,
                 &mut |v| out.push(v)
             )
             .unwrap(),

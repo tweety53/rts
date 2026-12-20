@@ -25,6 +25,18 @@ Options:
 Only `run` records: a result is worth remembering only together with what the test ran of the
 app. `select` and `analyze` work as everywhere; `record` and `seed` refuse.
 
+`run --units-from FILE` runs exactly the units the file names (one per line, as `select --out`
+writes them; `#` comments and blank lines skipped), stale or not, instead of the stale ones, and
+watches and records them the same way. A selection made outside rts (a graph over the backend and
+other repositories) goes through it, so its green tests are still remembered with their hits. A
+line naming no unit of the run is an error, before anything runs; an empty list runs nothing.
+
+The state file can be shared by every worktree: keys hold no paths or commits, each save replaces
+the file in one step (written beside it, then renamed), and a run loads, records and saves under
+a lock on a file next to it, so runs finishing together do not drop each other's results. The
+limit: the lock is advisory and local (`flock`), so a state file on a network file system, or a
+writer that does not go through rts, is not covered.
+
 ## Units
 
 A unit is one test in one project, named as Playwright's `--test-list` file names it:
