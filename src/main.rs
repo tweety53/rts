@@ -71,6 +71,7 @@ enum StackCommand {
         command: Command,
     },
     /// Playwright tests of a Kotlin/Wasm app; a unit is one test in one project.
+    #[command(name = "playwright-wasm")]
     Playwright {
         #[command(flatten)]
         target: playwright::Target,

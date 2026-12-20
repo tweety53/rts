@@ -1088,7 +1088,7 @@ impl Model {
                 ("helpers", unit.helpers.clone()),
                 ("config", config.clone()),
             ]);
-            // A UI unit's frontend Kotlin is keyed by the `playwright` stack instead.
+            // A UI unit's frontend Kotlin is keyed by the `playwright-wasm` stack instead.
             let own_pieces = if observed_frontend && !spec.starts_with("api/") {
                 &ui_pieces
             } else {

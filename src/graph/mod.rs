@@ -50,7 +50,7 @@ pub struct Target {
     /// suite). Their keys are the same as in the whole suite.
     #[arg(long, global = true)]
     suite: Option<PathBuf>,
-    /// The UI tests' frontend Kotlin is left to the `playwright` stack, which keys each test on
+    /// The UI tests' frontend Kotlin is left to the `playwright-wasm` stack, which keys each test on
     /// the functions it is seen to run: the frontend's main Kotlin sources leave the keys of
     /// every unit outside `api/`.
     #[arg(long, global = true)]

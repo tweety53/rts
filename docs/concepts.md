@@ -80,7 +80,7 @@ A stack can find a unit's inputs in two ways, and may use both:
 - **Observed**, by watching the unit run: the stack returns what each unit used with its result,
   and `Analysis::observed` hashes the current values of those inputs. A unit is then up to date
   when its derived components are unchanged and everything it used last time still has the
-  same value. Code that has never been watched always runs. The go and playwright stacks work
+  same value. Code that has never been watched always runs. The go and playwright-wasm stacks work
   this way for every unit, the jvm stack for full-context test classes.
 
 `Analysis::observes` says per unit which of the two applies. An observed unit is remembered only

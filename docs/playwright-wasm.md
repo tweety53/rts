@@ -1,10 +1,10 @@
-# The playwright stack
+# The playwright-wasm stack
 
 Playwright end-to-end tests of a Kotlin/Wasm web app, run against the app a development server
 is already serving.
 
 ```sh
-rts playwright run --root ../gymie-playwright --test-list-from specs.txt --state FILE
+rts playwright-wasm run --root ../gymie-playwright --test-list-from specs.txt --state FILE
 ```
 
 Options:

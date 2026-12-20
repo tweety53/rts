@@ -57,7 +57,7 @@ with a literal title, or the same on a name bound to `test` (`import { test as b
 
 With `--observed-frontend`, the frontend's main Kotlin sources (`fe:` files under
 `src/<set>Main/kotlin/`) leave the keys of every unit outside `api/`: those tests' frontend code is
-left to the `playwright` stack ([playwright.md](playwright.md)), which keys each test on the
+left to the `playwright-wasm` stack ([playwright-wasm.md](playwright-wasm.md)), which keys each test on the
 functions it is seen to run. A run selects what either stack finds stale. Everything else stays:
 the nodes keep their files for ownership, the lint and the screens' routes (a route still reaches
 the specs driving a screen whose API method calls it), and frontend resources, build files and

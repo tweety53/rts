@@ -479,7 +479,7 @@ fn share_startup(
 
 impl Stack for Playwright {
     fn name(&self) -> &'static str {
-        "playwright"
+        "playwright-wasm"
     }
 
     fn default_scope(&self) -> String {
@@ -600,7 +600,7 @@ impl Stack for Playwright {
         _path: &Path,
         _since: Option<SystemTime>,
     ) -> Result<HashMap<String, UnitResult>> {
-        bail!("the playwright stack records through `run` only: it has to watch the tests run")
+        bail!("the playwright-wasm stack records through `run` only: it has to watch the tests run")
     }
 
     /// The test as Playwright's `--test-list` takes it.
