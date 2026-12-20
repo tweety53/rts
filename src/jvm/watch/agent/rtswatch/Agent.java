@@ -20,8 +20,7 @@ import java.util.function.ToIntFunction;
  *
  * The argument is a file of lines: {@code out=<directory for the windows>}, one
  * {@code dir=<class directory>} for each directory whose classes are watched, and
- * {@code root=<directory>} for where the project is. With {@code requests=<header>} a server is
- * watched per request, by the test the header names (see {@link Recorder#request}).
+ * {@code root=<directory>} for where the project is.
  */
 public final class Agent {
     private Agent() {}
@@ -30,7 +29,6 @@ public final class Agent {
         List<File> dirs = new ArrayList<>();
         File root = null;
         String out = null;
-        String header = null;
         for (String line : Files.readAllLines(Paths.get(options), StandardCharsets.UTF_8)) {
             if (line.startsWith("out=")) {
                 out = line.substring(4);
@@ -39,24 +37,18 @@ public final class Agent {
             } else if (line.startsWith("root=")) {
                 root = new File(line.substring(5));
                 Recorder.project(root);
-            } else if (line.startsWith("requests=")) {
-                header = line.substring(9);
             }
         }
         String jvm = ManagementFactory.getRuntimeMXBean().getName().replaceAll("[^0-9A-Za-z]", "_");
         Recorder.open(new File(out, jvm + ".windows").getPath());
-        if (header != null) {
-            Recorder.requests();
-        }
         ToIntFunction<String> register = Recorder::register;
         Consumer<String> note = Recorder::note;
         instrumentation.addTransformer(
                 (ClassFileTransformer)
                         new Isolated()
                                 .loadClass("rtswatch.impl.Entries")
-                                .getConstructor(
-                                        List.class, File.class, String.class, ToIntFunction.class, Consumer.class)
-                                .newInstance(dirs, root, header, register, note));
+                                .getConstructor(List.class, File.class, ToIntFunction.class, Consumer.class)
+                                .newInstance(dirs, root, register, note));
     }
 
     /**

@@ -77,11 +77,6 @@ enum StackCommand {
         #[command(subcommand)]
         command: Command,
     },
-    /// A backend server watched per request by the tests that drive it (see docs/jvm.md).
-    Backend {
-        #[command(subcommand)]
-        command: jvm::backend::Command,
-    },
     /// Internal, used as `go test -exec`: starts one test binary with its access log on.
     #[command(hide = true)]
     GoTestExec {
@@ -170,9 +165,6 @@ fn main() -> ExitCode {
         }
         StackCommand::Playwright { target, command } => {
             playwright::Playwright::new(target).and_then(|stack| execute(&stack, command))
-        }
-        StackCommand::Backend { command } => {
-            jvm::backend::execute(command).and_then(|out| print(out).map(|()| 0))
         }
         StackCommand::GoTestExec { logs, command } => golang::watch(&logs, &command),
     };

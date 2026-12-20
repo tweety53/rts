@@ -30,9 +30,6 @@ public final class Entries implements ClassFileTransformer {
     private static final String MAPPED = "org/springframework/web/method/HandlerMethod";
     /** What every call through a proxy with something around it goes through. */
     private static final String ADVISED = "org/springframework/aop/framework/ReflectiveMethodInvocation";
-    /** Where Tomcat starts on every request, before any filter. */
-    private static final String SERVED = "org/apache/catalina/connector/CoyoteAdapter";
-    private static final String SERVED_METHOD = "(Lorg/apache/coyote/Request;Lorg/apache/coyote/Response;)V";
 
     /** What SQL goes through on its way to a database, whoever wrote the driver. */
     private static final List<String> SQL_TYPES = Arrays.asList(
@@ -51,8 +48,6 @@ public final class Entries implements ClassFileTransformer {
 
     private final List<File> dirs;
     private final List<String> locations = new ArrayList<>();
-    /** The header naming the test a request is for, when watching per request; else null. */
-    private final String header;
     /** Where the project is, or null when that is not known. */
     private final String project;
     /** A kind of type and a type -> whether the type is of that kind. */
@@ -61,11 +56,9 @@ public final class Entries implements ClassFileTransformer {
     private final ToIntFunction<String> register;
     private final Consumer<String> note;
 
-    public Entries(
-            List<File> dirs, File root, String header, ToIntFunction<String> register, Consumer<String> note)
+    public Entries(List<File> dirs, File root, ToIntFunction<String> register, Consumer<String> note)
             throws MalformedURLException {
         this.dirs = dirs;
-        this.header = header;
         String project = root == null ? null : root.toURI().toURL().toString();
         this.project = project == null || project.endsWith("/") ? project : project + "/";
         for (File dir : dirs) {
@@ -87,9 +80,6 @@ public final class Entries implements ClassFileTransformer {
         }
         if (name == null) {
             return null;
-        }
-        if (header != null && SERVED.equals(name)) {
-            return served(bytes);
         }
         if (!watched(domain, name)) {
             return sqlReporting(loader, name, bytes);
@@ -125,7 +115,7 @@ public final class Entries implements ClassFileTransformer {
                 return new File(dirs.get(i), name + ".class").isFile();
             }
         }
-        if (project == null || !inTheProject(from)) {
+        if (project == null || from.endsWith("/") || !from.startsWith(project)) {
             return false;
         }
         for (File dir : dirs) {
@@ -134,72 +124,6 @@ public final class Entries implements ClassFileTransformer {
             }
         }
         return false;
-    }
-
-    /**
-     * Whether an archive the class was loaded from is somewhere in the project: a file there,
-     * or a part of one (Spring Boot's {@code jar:nested:/<project>/app.jar/!BOOT-INF/classes/!/}).
-     */
-    private boolean inTheProject(String from) {
-        if (from.startsWith(project)) {
-            return !from.endsWith("/");
-        }
-        String path = project.substring("file:".length());
-        return from.startsWith("jar:nested:" + path) || from.startsWith("jar:file:" + path);
-    }
-
-    /**
-     * Makes Tomcat hand the header naming a request's test to {@link rtswatch.Recorder#request}
-     * as it starts on the request. Without that nothing can be told per request, and the
-     * windows say so.
-     */
-    private byte[] served(byte[] bytes) {
-        final boolean[] placed = {false};
-        try {
-            ClassReader reader = new ClassReader(bytes);
-            ClassWriter writer = new ClassWriter(reader, 0);
-            reader.accept(
-                    new ClassVisitor(Opcodes.ASM9, writer) {
-                        @Override
-                        public MethodVisitor visitMethod(
-                                int access, String method, String descriptor, String signature, String[] exceptions) {
-                            MethodVisitor next = super.visitMethod(access, method, descriptor, signature, exceptions);
-                            if (!method.equals("service") || !descriptor.equals(SERVED_METHOD)) {
-                                return next;
-                            }
-                            placed[0] = true;
-                            return new MethodVisitor(Opcodes.ASM9, next) {
-                                @Override
-                                public void visitCode() {
-                                    super.visitCode();
-                                    super.visitVarInsn(Opcodes.ALOAD, 1);
-                                    super.visitLdcInsn(header);
-                                    super.visitMethodInsn(
-                                            Opcodes.INVOKEVIRTUAL,
-                                            "org/apache/coyote/Request",
-                                            "getHeader",
-                                            "(Ljava/lang/String;)Ljava/lang/String;",
-                                            false);
-                                    super.visitMethodInsn(
-                                            Opcodes.INVOKESTATIC, "rtswatch/Recorder", "request", "(Ljava/lang/String;)V", false);
-                                }
-
-                                @Override
-                                public void visitMaxs(int stack, int locals) {
-                                    super.visitMaxs(Math.max(stack, 2), locals);
-                                }
-                            };
-                        }
-                    },
-                    0);
-            if (placed[0]) {
-                return writer.toByteArray();
-            }
-            note.accept("! unwatched " + SERVED);
-        } catch (Throwable problem) {
-            note.accept("! unwatched " + SERVED + " " + problem);
-        }
-        return null;
     }
 
     /**
