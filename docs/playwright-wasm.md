@@ -54,7 +54,7 @@ working tree, uncommitted changes included.
    module has a memory of its own (Kotlin/Wasm imports one), which current browsers have.
    Functions the compiler generates have no place in the source map (data class members,
    serializers, constructors); one gets a slot too when its name names a class declared at the
-   top level of a frontend file, or a file's property initialiser.
+   top level of a frontend file, a lambda of a function declared there (`<function>$lambda…`, `$slambda…`: an incremental build can leave it out of the source map), or a file's property initialiser.
 3. **The fixture** of the Playwright checkout does the rest, and only when `RTS_HITS_DIR` is set.
    rts puts the served build (`original.wasm`) and the instrumented copy (`app.wasm`) there; the
    fixture serves the copy in place of a byte-identical original, reads the set bytes back from
@@ -109,7 +109,8 @@ replaced by what it stands for:
 |-----------|-------------|
 | function (`call`, `return_call`, `ref.func`) | its name, or an import's `module.field` |
 | global (`global.get`, `global.set`) | its name, or an import's `module.field` |
-| type (struct, array, function, block, reference types) | its name in the name section when no other type has it, else a hash of its structure with the types it refers to replaced the same way, three levels deep |
+| type (struct, array, function, block, reference types) | its name in the name section when no other type has it or every type of that name has the same structure (an incremental build can emit copies), else a hash of its structure with the types it refers to replaced the same way, three levels deep |
+| package of a function-reference adapter class (`Function0_bound1_A`, `SuspendFunction1_bound3_AAA`, `KSuspendFunction0R_bound1_A`) in a function, type or global name | dropped: the compiler puts one such class per shape in the package of whichever file it compiles first, so the package moves with the build order |
 | data segment (`array.new_data`, `memory.init`, …) | a hash of the segment's bytes |
 | tag (`throw`, `catch`) | its name, or an import's `module.field` |
 | string literal id (the `i32.const` before `global.get <literal>; call _stringLiteral…`) | dropped: the id is the literal's place in the module's pool, the global names the literal |

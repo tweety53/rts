@@ -3,18 +3,25 @@
 //! constructors of classes and companions, property initialisers.
 //!
 //! Kotlin/Wasm names a function `<package>.<Class>.<member>` (nested classes and lambdas add
-//! more), and a file's property initialiser `<package>.<init properties File.kt>`. The class is
-//! found among the top-level declarations of the project's files. A name that says nothing more
+//! more), a top-level function's lambdas `<package>.<function>$lambda…` (`$slambda…`), and a file's property
+//! initialiser `<package>.<init properties File.kt>`. The class or function is found among the
+//! top-level declarations of the project's files. A source map can leave a lambda unplaced in one
+//! build and place it in the next (an incremental build), so the name places it in both. A name that says nothing more
 //! than its package (a companion's `<package>.Companion.serializer`) places nothing: standing
 //! for the whole package would make every test depend on most of the app.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// The project's top-level classes, objects and interfaces, and its files, by package.
 #[derive(Default)]
 pub struct Declarations {
     /// `package.Name` to the files declaring it (a private class can be declared in two).
     classes: HashMap<String, Vec<String>>,
+    /// `package.name` of a top-level function to the files declaring one of that name.
+    functions: HashMap<String, Vec<String>>,
     /// Package to its files.
     files: HashMap<String, Vec<String>>,
 }
@@ -28,6 +35,15 @@ impl Declarations {
                 .entry(format!("{package}.{name}"))
                 .or_default()
                 .push(path.to_string());
+        }
+        for name in top_level_functions(text) {
+            let files = self
+                .functions
+                .entry(format!("{package}.{name}"))
+                .or_default();
+            if !files.iter().any(|f| f == path) {
+                files.push(path.to_string());
+            }
         }
         self.files
             .entry(package)
@@ -61,10 +77,21 @@ impl Declarations {
                     .cloned()
                     .collect();
             }
-            return segments
-                .get(end)
-                .and_then(|class| self.classes.get(&format!("{package}.{class}")))
-                .cloned()
+            let Some(name) = segments.get(end) else {
+                return Vec::new();
+            };
+            let qualified = format!("{package}.{name}");
+            if let Some(files) = self.classes.get(&qualified) {
+                return files.clone();
+            }
+            // A top-level function's lambda: `<package>.<function>$lambda…` (`$slambda…` when it
+            // suspends).
+            let rest = &function[plain.len()..];
+            let lambda = (rest.starts_with("$lambda") || rest.starts_with("$slambda"))
+                && end + 1 == segments.len();
+            return lambda
+                .then(|| self.functions.get(&qualified).cloned())
+                .flatten()
                 .unwrap_or_default();
         }
         Vec::new()
@@ -78,6 +105,18 @@ fn package(text: &str) -> String {
         .find_map(|line| line.strip_prefix("package "))
         .map(|p| p.trim().trim_end_matches(';').to_string())
         .unwrap_or_default()
+}
+
+/// The names of the functions declared at the top level of a Kotlin file: a `fun` at the start
+/// of a line, after its annotations and modifiers, with an extension's receiver skipped.
+fn top_level_functions(text: &str) -> Vec<String> {
+    static FUN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^(?:@\w+(?:\([^)\n]*\))?\s+)*(?:(?:private|internal|public|inline|suspend|actual|expect|tailrec|operator|infix)\s+)*fun\s+(?:<[^>\n]*>\s*)?(?:[\w.<>?, *]+\.)?(\w+)\s*\(",
+        )
+        .expect("valid regex")
+    });
+    FUN.captures_iter(text).map(|c| c[1].to_string()).collect()
 }
 
 /// The names of the classes, objects and interfaces declared at the top level of a Kotlin
@@ -195,6 +234,20 @@ fun helper() = Profile::class
             Vec::<String>::new()
         );
         assert_eq!(files("androidx.compose.Foo.bar"), Vec::<String>::new());
+        assert_eq!(files("com.acme.ui.back$lambda.invoke"), [back]);
+        assert_eq!(files("com.acme.ui.back$lambda$lambda.invoke"), [back]);
+        assert_eq!(files("com.acme.ui.back$slambda.invoke"), [back]);
+        assert_eq!(files("com.acme.ui.back"), Vec::<String>::new());
+        assert_eq!(
+            files("com.acme.ui.missing$lambda.invoke"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            top_level_functions(
+                "@Composable\nprivate fun <T> List<T>.rows(x: Int) {}\n    fun nested() {}\n"
+            ),
+            ["rows"]
+        );
         assert!(declarations.in_project("com.acme.domain.Companion.serializer"));
         assert!(!declarations.in_project("androidx.compose.Foo.bar"));
     }

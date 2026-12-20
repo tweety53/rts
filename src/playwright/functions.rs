@@ -62,6 +62,8 @@ use wasmparser::{
 };
 
 use crate::hash::{Digest, of_bytes};
+use regex::Regex;
+use std::sync::LazyLock;
 
 /// A wasm build's functions, with keys computed on demand.
 pub struct Functions {
@@ -234,11 +236,14 @@ impl Functions {
             }
         }
         for name in global_names.values_mut() {
-            *name = without_checkout_paths(name);
+            *name = without_adapter_packages(&without_checkout_paths(name));
+        }
+        for name in type_names.values_mut() {
+            *name = without_adapter_packages(name);
         }
         for (index, name) in function_names {
             if let Some(slot) = names.get_mut(index as usize) {
-                *slot = Some(name);
+                *slot = Some(without_adapter_packages(&name));
             }
         }
         // A function nothing calls or refers to never runs, so what it reads does not count.
@@ -590,6 +595,25 @@ fn ids_of(mut operators: wasmparser::OperatorsReader) -> Result<(Vec<i64>, Optio
     Ok((listed, own))
 }
 
+/// `name` without what the build order decides in it: the package of every function-reference
+/// adapter class it names (`kotlin.sequences.Function1.<init>` and
+/// `kotlin.text.Function0_bound1_A.<init>` read `Function1.<init>` and `Function0_bound1_A.<init>`),
+/// and the number of a property-reference global (`pkg.$KPROPERTY3` reads `pkg.$KPROPERTY`). The
+/// compiler makes one adapter class per shape (`Function<arity>`, `…_bound<n>_<kinds>`,
+/// `SuspendFunction…`, `KSuspendFunction…R…`, `ComposableLambda$invoke`) in the package of whichever file it compiles first,
+/// and numbers a package's property references in the order it meets them, so both move with the
+/// build order and say nothing about the code.
+fn without_adapter_packages(name: &str) -> String {
+    static ADAPTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:[A-Za-z_][\w$]*\.)+(K?(?:Suspend)?Function\d+R?(?:_bound\d+_[A-Z]*)?|ComposableLambda\$invoke)([^A-Za-z0-9]|$)")
+            .expect("valid regex")
+    });
+    static KPROPERTY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\$KPROPERTY\d+\b").expect("valid regex"));
+    let name = ADAPTER.replace_all(name, "$1$2");
+    KPROPERTY.replace_all(&name, "$$KPROPERTY").into_owned()
+}
+
 /// `text` with the checkout part of every absolute source path cut off, so that
 /// `/home/me/app-worktrees/x/shared/src/A.kt` reads `shared/src/A.kt`. The compiler writes the
 /// path of the source file into some string literals (the signatures of function references),
@@ -619,9 +643,11 @@ fn without_checkout_paths(text: &str) -> String {
 
 /// A stable label per type: its name in the name section when no other type has it, else a
 /// hash of its structure (`texts`, the types as text) in which the types it refers to stand
-/// by their own labels. A structure can refer to itself through others, so the labels are
-/// refined a few times from a start that knows only the unique names; references the rounds
-/// do not settle still differ only where the structures do.
+/// by their own labels. Types that share a name and, so resolved, a structure are one type to a
+/// key and keep the plain name: an incremental build can emit such copies, and a copy appearing
+/// must not rename the type in every function that uses it. A structure can refer to itself
+/// through others, so the labels are refined a few times from a start that knows only the
+/// unique names; references the rounds do not settle still differ only where the structures do.
 fn type_labels(texts: &[String], names: &HashMap<u32, String>) -> HashMap<u32, String> {
     let mut count: HashMap<&str, usize> = HashMap::new();
     for name in names.values() {
@@ -632,19 +658,36 @@ fn type_labels(texts: &[String], names: &HashMap<u32, String>) -> HashMap<u32, S
         .map(|i| unique(i).unwrap_or_else(|| "?".to_string()))
         .collect();
     for _ in 0..3 {
-        labels = texts
+        let hashes: Vec<String> = texts
             .iter()
-            .enumerate()
-            .map(|(i, text)| {
-                unique(i as u32).unwrap_or_else(|| {
-                    let resolved = replace_types(text, &|t| {
-                        labels
-                            .get(t as usize)
-                            .cloned()
-                            .unwrap_or_else(|| format!("type?{t}"))
-                    });
-                    let name = names.get(&(i as u32)).map_or("", String::as_str);
-                    format!("{name}~{}", &of_bytes(resolved.as_bytes())[..12])
+            .map(|text| {
+                let resolved = replace_types(text, &|t| {
+                    labels
+                        .get(t as usize)
+                        .cloned()
+                        .unwrap_or_else(|| format!("type?{t}"))
+                });
+                of_bytes(resolved.as_bytes())[..12].to_string()
+            })
+            .collect();
+        // Per shared name, the structures its types have.
+        let mut shapes: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for (i, name) in names {
+            if count[name.as_str()] > 1
+                && let Some(hash) = hashes.get(*i as usize)
+            {
+                shapes.entry(name).or_default().insert(hash);
+            }
+        }
+        labels = (0..texts.len() as u32)
+            .map(|i| {
+                unique(i).unwrap_or_else(|| {
+                    let name = names.get(&i).map_or("", String::as_str);
+                    if !name.is_empty() && shapes.get(name).is_some_and(|s| s.len() == 1) {
+                        name.to_string()
+                    } else {
+                        format!("{name}~{}", hashes[i as usize])
+                    }
                 })
             })
             .collect();
@@ -925,6 +968,53 @@ mod tests {
         );
         assert_eq!(without_checkout_paths("app/src/main"), "app/src/main");
         assert_eq!(without_checkout_paths("'plain text"), "'plain text");
+    }
+
+    #[test]
+    fn names_drop_what_the_build_order_decides() {
+        assert_eq!(
+            without_adapter_packages("kotlin.sequences.Function0_bound1_A.<init>"),
+            without_adapter_packages("kotlin.collections.Function0_bound1_A.<init>"),
+        );
+        assert_eq!(
+            without_adapter_packages("com.app.api.SuspendFunction1_bound3_AAA.invoke"),
+            "SuspendFunction1_bound3_AAA.invoke"
+        );
+        assert_eq!(
+            without_adapter_packages("com.app.ui.KSuspendFunction0R_bound1_A"),
+            "KSuspendFunction0R_bound1_A"
+        );
+        assert_eq!(
+            without_adapter_packages("com.app.ui.Function2Kt.f"),
+            "com.app.ui.Function2Kt.f"
+        );
+    }
+
+    #[test]
+    fn copies_of_a_type_keep_its_plain_name_and_differing_types_of_one_name_are_told_apart() {
+        let texts = |n: usize| -> Vec<String> {
+            let mut t = vec![
+                "(struct (ref (module 1)))".to_string(),
+                "(struct i32)".to_string(),
+            ];
+            t.extend((0..n).map(|_| "(struct (ref (module 1)))".to_string()));
+            t
+        };
+        let names = |n: u32| -> HashMap<u32, String> {
+            let mut m = HashMap::from([(0, "A".to_string()), (1, "B".to_string())]);
+            m.extend((0..n).map(|i| (2 + i, "A".to_string())));
+            m
+        };
+        assert_eq!(type_labels(&texts(0), &names(0))[&0], "A");
+        assert_eq!(type_labels(&texts(2), &names(2))[&0], "A");
+        let other = vec![
+            "(struct (ref (module 1)))".to_string(),
+            "(struct i32)".to_string(),
+            "(struct i64)".to_string(),
+        ];
+        let labels = type_labels(&other, &names(1));
+        assert!(labels[&0].starts_with("A~"));
+        assert_ne!(labels[&0], labels[&2]);
     }
 
     #[test]
