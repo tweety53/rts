@@ -359,24 +359,29 @@ impl Functions {
             Ok(text) => digest.field(&text),
             Err(_) => digest.field("raw").field(&of_bytes(bytes)),
         };
-        // What it calls without a slot, depth first; a cycle names the function instead.
+        // What it calls without a slot, depth first; a cycle names the function instead. The
+        // parts go in sorted, not in index order: indices move between builds.
         path.push(index);
         callees.sort();
         callees.dedup();
         let mut cyclic = false;
+        let mut parts = Vec::new();
         for callee in callees {
             if !self.followed.get(callee as usize).copied().unwrap_or(false) {
                 continue;
             }
-            let part = if path.contains(&callee) {
+            parts.push(if path.contains(&callee) {
                 cyclic = true;
                 format!("cycle {}", self.function_name(callee))
             } else {
                 let (part, met) = self.hash(callee, path);
                 cyclic |= met;
                 part
-            };
-            digest.field(&part);
+            });
+        }
+        parts.sort();
+        for part in &parts {
+            digest.field(part);
         }
         path.pop();
         let hash = digest.finish();
@@ -775,6 +780,35 @@ mod tests {
     fn a_body_keeps_its_key_when_only_indices_shift() {
         let before = main_hash(build(false, &[0x01], "app.helper"));
         assert_eq!(main_hash(build(true, &[0x01], "app.helper")), before);
+    }
+
+    #[test]
+    fn followed_callees_count_by_what_they_are_not_by_their_order_in_the_build() {
+        // `main` calls `a` then `b`; in the second build `b` comes before `a`.
+        let key = |swap: bool| {
+            let (first, second) = if swap {
+                ("app.b", "app.a")
+            } else {
+                ("app.a", "app.b")
+            };
+            let bodies = |n: &str| {
+                if n == "app.a" {
+                    body(&[0x01])
+                } else {
+                    body(&[0x01, 0x01])
+                }
+            };
+            let (ia, ib) = if swap { (1u8, 0u8) } else { (0, 1) };
+            let functions = [
+                (first, bodies(first)),
+                (second, bodies(second)),
+                ("app.main", body(&[0x10, ia, 0x10, ib])),
+            ];
+            read(module_with(&functions, &[]))
+                .hash_of("app.main")
+                .unwrap()
+        };
+        assert_eq!(key(false), key(true));
     }
 
     #[test]

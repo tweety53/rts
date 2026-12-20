@@ -139,7 +139,8 @@ belong to a package of the frontend (the compiler's code, `$lambda`, coroutine s
 it did not place): their change shows in their callers. Callees with a slot are left out (if one
 ran it is a hit of its own; if not, it does not matter), and so is library code: the build files
 that pin libraries are watched as files. A cycle names the function it comes back to instead of
-following it.
+following it. The callees' keys are taken in sorted, not in the order of their indices, which move
+between builds.
 
 What stays file-level: `spec`, `baselines` and `frontend-unwatched` (resources, constants and
 declarations without code, build files).

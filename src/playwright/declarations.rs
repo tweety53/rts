@@ -85,9 +85,10 @@ impl Declarations {
                 return files.clone();
             }
             // A top-level function's lambda: `<package>.<function>$lambda…` (`$slambda…` when it
-            // suspends).
+            // suspends), also inside an object it makes (`<function>$o$…$slambda…`).
             let rest = &function[plain.len()..];
-            let lambda = (rest.starts_with("$lambda") || rest.starts_with("$slambda"))
+            let lambda = rest.starts_with('$')
+                && (rest.contains("$lambda") || rest.contains("$slambda"))
                 && end + 1 == segments.len();
             return lambda
                 .then(|| self.functions.get(&qualified).cloned())
@@ -237,6 +238,14 @@ fun helper() = Profile::class
         assert_eq!(files("com.acme.ui.back$lambda.invoke"), [back]);
         assert_eq!(files("com.acme.ui.back$lambda$lambda.invoke"), [back]);
         assert_eq!(files("com.acme.ui.back$slambda.invoke"), [back]);
+        assert_eq!(
+            files("com.acme.ui.back$o$flow$o$collect$slambda.invoke"),
+            [back]
+        );
+        assert_eq!(
+            files("com.acme.ui.back$o$flow.collect"),
+            Vec::<String>::new()
+        );
         assert_eq!(files("com.acme.ui.back"), Vec::<String>::new());
         assert_eq!(
             files("com.acme.ui.missing$lambda.invoke"),
