@@ -55,13 +55,14 @@ with a literal title, or the same on a name bound to `test` (`import { test as b
 
 ## The UI tests' frontend, observed
 
-With `--observed-frontend`, the frontend's main Kotlin sources (`fe:` files under
-`src/<set>Main/kotlin/`) leave the keys of every unit outside `api/`: those tests' frontend code is
-left to the `playwright-wasm` stack ([playwright-wasm.md](playwright-wasm.md)), which keys each test on the
+With `--observed-frontend <list>`, where `<list>` is the `playwright-wasm` stack's
+`--test-list-from` file, the frontend's main Kotlin sources (`fe:` files under
+`src/<set>Main/kotlin/`) leave the keys of the units of the specs that file names, except `api/` and
+`android/` specs (the wasm stack never runs their frontend): those tests' frontend code is left to the `playwright-wasm` stack ([playwright-wasm.md](playwright-wasm.md)), which keys each test on the
 functions it is seen to run. A run selects what either stack finds stale. Everything else stays:
 the nodes keep their files for ownership, the lint and the screens' routes (a route still reaches
 the specs driving a screen whose API method calls it), and frontend resources, build files and
-`api/` specs are keyed as before.
+`api/` and `android/` specs and the specs the list leaves out are keyed as before.
 
 ## What the stack reads from the graph
 

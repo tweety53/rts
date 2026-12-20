@@ -35,7 +35,7 @@ is stale. The first run has no state, so it runs everything.
 | Command | Does |
 |---------|------|
 | `run` | the whole loop |
-| `select [--no-prepare] [--out FILE] [--explain]` | builds like `run` (unless `--no-prepare`), then prints the stale units and why |
+| `select [--no-prepare] [--out FILE] [--explain]` | builds like `run` (unless `--no-prepare`), then prints the stale units and why (`--explain` adds `fresh_units`, the units nothing changed under) |
 | `record --results PATH` | remembers the results of a run you started yourself |
 | `seed` | declares every unit up to date without running it |
 | `analyze [--units]` | shows how the units are classified |

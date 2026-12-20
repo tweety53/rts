@@ -12,7 +12,7 @@ mod playwright;
 mod routes;
 mod text;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,11 +50,22 @@ pub struct Target {
     /// suite). Their keys are the same as in the whole suite.
     #[arg(long, global = true)]
     suite: Option<PathBuf>,
-    /// The UI tests' frontend Kotlin is left to the `playwright-wasm` stack, which keys each test on
-    /// the functions it is seen to run: the frontend's main Kotlin sources leave the keys of
-    /// every unit outside `api/`.
+    /// The `playwright-wasm` stack's `--test-list-from` file: the UI specs it watches, whose
+    /// frontend Kotlin it keys on the functions each test is seen to run. The frontend's main
+    /// Kotlin sources leave the keys of those specs' units, outside `api/` and `android/`, and
+    /// only theirs: a spec it does not watch keeps the graph's frontend links.
     #[arg(long, global = true)]
-    observed_frontend: bool,
+    observed_frontend: Option<PathBuf>,
+}
+
+/// The spec files a list names, one per line (`#` starts a comment), as `--test-list-from` reads
+/// them.
+fn spec_list(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
 }
 
 fn parse_repo(value: &str) -> Result<(String, String), String> {
@@ -73,7 +84,7 @@ pub struct GraphStack {
     repos: Vec<(String, PathBuf)>,
     pw_args: Vec<String>,
     per_test: bool,
-    observed_frontend: bool,
+    observed_frontend: Option<PathBuf>,
     suite: Option<PathBuf>,
 }
 
@@ -216,7 +227,13 @@ impl Stack for GraphStack {
                 errors.join("\n  ")
             );
         }
-        let model = Model::build(&project, self.per_test, self.observed_frontend)?;
+        let watched = match &self.observed_frontend {
+            Some(path) => Some(spec_list(
+                &fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
+            )),
+            None => None,
+        };
+        let model = Model::build(&project, self.per_test, watched.as_ref())?;
         Ok(Box::new(match &self.suite {
             Some(path) => {
                 let text = fs::read_to_string(path)

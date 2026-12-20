@@ -926,7 +926,11 @@ pub struct Model {
 impl Model {
     /// The model of every spec, or, `per_test`, of every test of every spec (`<spec>:<line>`; a
     /// spec whose tests cannot be told apart stays one unit).
-    pub fn build(project: &Project, per_test: bool, observed_frontend: bool) -> Result<Model> {
+    pub fn build(
+        project: &Project,
+        per_test: bool,
+        observed_frontend: Option<&BTreeSet<String>>,
+    ) -> Result<Model> {
         let graph = &project.graph;
         // Every file's pieces, by where they go; and the same without the frontend's main Kotlin,
         // for the UI units when `observed_frontend` leaves that code to what each test is seen to run.
@@ -943,7 +947,8 @@ impl Model {
                     continue;
                 };
                 let label = format!("{}:{rel}", checkout.prefix);
-                let observed = observed_frontend && checkout.prefix == "fe" && main_kotlin(rel);
+                let observed =
+                    observed_frontend.is_some() && checkout.prefix == "fe" && main_kotlin(rel);
                 for (target, hash) in split_file(project, &checkout.prefix, rel, &content) {
                     if !observed {
                         ui_pieces
@@ -1088,12 +1093,12 @@ impl Model {
                 ("helpers", unit.helpers.clone()),
                 ("config", config.clone()),
             ]);
-            // A UI unit's frontend Kotlin is keyed by the `playwright-wasm` stack instead.
-            let own_pieces = if observed_frontend && !spec.starts_with("api/") {
-                &ui_pieces
-            } else {
-                &pieces
-            };
+            // A UI unit of a spec the `playwright-wasm` stack watches has its frontend Kotlin keyed
+            // there instead; the API and Android specs, and specs it does not watch, keep it here.
+            let watched = observed_frontend.is_some_and(|specs| specs.contains(*spec))
+                && !spec.starts_with("api/")
+                && !spec.starts_with("android/");
+            let own_pieces = if watched { &ui_pieces } else { &pieces };
             for (target, hash) in own_pieces {
                 let reaches = match target {
                     Target::Node(id) => affects(graph, id, &unit.id, &closure, smoke),
@@ -1353,11 +1358,11 @@ pub mod testkit {
         }
 
         pub fn model(&self) -> Model {
-            Model::build(&self.project().unwrap(), false, false).unwrap()
+            Model::build(&self.project().unwrap(), false, None).unwrap()
         }
 
         pub fn test_model(&self) -> Model {
-            Model::build(&self.project().unwrap(), true, false).unwrap()
+            Model::build(&self.project().unwrap(), true, None).unwrap()
         }
     }
 }
@@ -1412,7 +1417,20 @@ mod tests {
         let f = Fixture::new();
         let file = "fe/shared/src/commonMain/kotlin/Extra.kt";
         f.write(file, "fun extra() = 1\n");
-        let build = |f: &Fixture| Model::build(&f.project().unwrap(), false, true).unwrap();
+        let android = "android/app.spec.ts";
+        f.write(&format!("pw/{android}"), "test('app', async () => {});\n");
+        f.write(
+            "pw/rts/graph.json",
+            &testkit::GRAPH.replace(
+                r#""api/units.spec.ts": ["harness"]"#,
+                r#""api/units.spec.ts": ["harness"], "android/app.spec.ts": ["harness"]"#,
+            ),
+        );
+        // The wasm stack watches every spec here but the shell spec; the API and Android specs
+        // are listed too, as a list may name them, and still keep the frontend in their keys.
+        let watched: BTreeSet<String> = [PLAN, BODY, API, android].map(String::from).into();
+        let build =
+            |f: &Fixture| Model::build(&f.project().unwrap(), false, Some(&watched)).unwrap();
         let before = build(&f);
         f.write(file, "fun extra() = 2\n");
         let after = build(&f);
@@ -1421,9 +1439,10 @@ mod tests {
             .iter()
             .filter(|u| before.parts[*u] != after.parts[*u])
             .collect();
-        // The file is owned by no node (`unowned`, every unit): only the API spec, which drives no
-        // frontend, still sees it.
-        assert_eq!(stale, [API]);
+        // The file is owned by no node (`unowned`, every unit): the API spec, which drives no
+        // frontend, the Android spec, whose app the wasm stack never runs, and the shell spec,
+        // which it does not watch, still see it.
+        assert_eq!(stale, [android, API, SHELL]);
         // A frontend resource stays in every unit's key.
         let before = build(&f);
         f.write("fe/shared/src/commonMain/composeResources/a.xml", "<a/>\n");

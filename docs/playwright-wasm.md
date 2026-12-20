@@ -59,8 +59,7 @@ working tree, uncommitted changes included.
    rts puts the served build (`original.wasm`) and the instrumented copy (`app.wasm`) there; the
    fixture serves the copy in place of a byte-identical original, reads the set bytes back from
    every page (on `pagehide` too, so reloads lose nothing) and writes
-   `hits/<project>-<retry>-<test id>.json` per test (the test id is `<spec>::<title path>`, as the
-   fixture stamps it on API requests), in two windows: `startup`, what a page ran until the
+   `hits/<project>-<retry>-<test id>.json` per test (the test id is `<spec>::<title path>`), in two windows: `startup`, what a page ran until the
    app landed, and `body`, what it ran after. The app has landed once a `screen_*` tag is live in
    `window.gymieTagBounds()`, checked every frame from the page's load: the first screen the app
    draws, on every load and reload (it is the tag `signIn`'s `expectRoom('home')` waits for). A

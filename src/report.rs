@@ -1,6 +1,6 @@
 //! The output format, one JSON object per step, identical for every stack.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -31,6 +31,15 @@ pub fn selection(stack: &str, analysis: &dyn Analysis, stale: &[Stale], explain:
         out["stale_units"] = stale
             .iter()
             .map(|s| json!({ "unit": s.unit, "kind": s.kind, "why": s.why, "absent_before": s.absent_before }))
+            .collect();
+        // The units with a passing recording nothing changed under: with `stale_units`, every unit
+        // the stack knows, so a reader can tell a unit it keys from one it does not.
+        let stale: HashSet<&str> = stale.iter().map(|s| s.unit.as_str()).collect();
+        out["fresh_units"] = analysis
+            .units()
+            .iter()
+            .filter(|u| !stale.contains(u.as_str()))
+            .map(|u| json!(u))
             .collect();
     }
     out
@@ -66,4 +75,28 @@ pub fn overview(stack: &str, analysis: &dyn Analysis) -> Value {
 /// One unit of `analyze --units`.
 pub fn unit(analysis: &dyn Analysis, unit: &str) -> Value {
     json!({ "unit": unit, "kind": analysis.kind(unit), "facts": analysis.facts(unit) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stack::testkit::FakeAnalysis;
+
+    #[test]
+    fn an_explained_selection_names_every_unit_the_stack_keys() {
+        let analysis = FakeAnalysis::default()
+            .unit("a", &[("x", "1")])
+            .unit("b", &[("x", "1")])
+            .unit("c", &[("x", "1")]);
+        let stale = [Stale {
+            unit: "b".to_string(),
+            kind: "plain",
+            why: vec!["new".to_string()],
+            absent_before: false,
+        }];
+        let out = selection("fake", &analysis, &stale, true);
+        assert_eq!(out["stale_units"][0]["unit"], "b");
+        assert_eq!(out["fresh_units"], json!(["a", "c"]));
+        assert!(selection("fake", &analysis, &stale, false)["fresh_units"].is_null());
+    }
 }
