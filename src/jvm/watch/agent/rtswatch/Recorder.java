@@ -31,8 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * A running server can be watched per request instead ({@link #request}): what a request's
  * thread runs is noted under the test the request names, and everything else (the start,
- * background work, requests naming no test) in the window that stays open. Work outside any
- * request under a method of a declared scheduled job ({@link #jobs}) is noted under that job.
+ * background work, requests naming no test) in the window that stays open.
  */
 public final class Recorder {
     private static final int CHUNK = 1 << 12;
@@ -40,14 +39,6 @@ public final class Recorder {
     private static final Bucket WINDOW = new Bucket();
     /** In requests mode: test -> what requests naming it saw. */
     private static final Map<String, Bucket> TESTS = new ConcurrentHashMap<>();
-    /** Scheduled job class -> what its runs saw, outside any request. */
-    private static final Map<String, Bucket> JOBS = new ConcurrentHashMap<>();
-    /** The binary names (`a/b/C`) of the declared scheduled job classes, or null. */
-    private static volatile java.util.regex.Pattern jobs;
-    /** The methods of job classes, by number, besides what sets them up. */
-    private static final Bucket JOB_METHODS = new Bucket();
-    /** Whether the thread has entered a method of a job class outside any request. */
-    private static final ThreadLocal<Boolean> RAN_JOB = new ThreadLocal<>();
     /** What the thread's current request names, or null. */
     private static final ThreadLocal<Bucket> CURRENT = new ThreadLocal<>();
     private static final List<String> NAMES = new ArrayList<>();
@@ -121,12 +112,6 @@ public final class Recorder {
             }
         }
 
-        /** Whether {@code id} is marked as seen. */
-        boolean has(int id) {
-            boolean[] chunk = seen[id >> 12];
-            return chunk != null && chunk[id & (CHUNK - 1)];
-        }
-
         private static boolean take(boolean[][] marks, int id) {
             boolean[] chunk = marks[id >> 12];
             if (chunk == null || !chunk[id & (CHUNK - 1)]) {
@@ -139,34 +124,7 @@ public final class Recorder {
 
     private static Bucket current() {
         Bucket bucket = CURRENT.get();
-        if (bucket != null) {
-            return bucket;
-        }
-        if (RAN_JOB.get() == null) {
-            return WINDOW;
-        }
-        String job = outermostJob();
-        return job == null ? WINDOW : JOBS.computeIfAbsent(job, key -> new Bucket());
-    }
-
-    /** The outermost job class with a method on the thread's stack, or null. */
-    private static String outermostJob() {
-        java.util.regex.Pattern pattern = jobs;
-        return StackWalker.getInstance().walk(frames -> frames
-                .map(frame -> frame.getClassName().replace('.', '/'))
-                .map(name -> name.indexOf('$') < 0 ? name : name.substring(0, name.indexOf('$')))
-                .filter(name -> pattern.matcher(name).matches())
-                .reduce((inner, outer) -> outer)
-                .orElse(null));
-    }
-
-    /**
-     * Declares the scheduled jobs: classes whose binary name ({@code a/b/C}) matches
-     * {@code pattern}. What a thread runs outside any request under a method of one is that
-     * job's, written as {@code job <class>}.
-     */
-    static void jobs(String pattern) {
-        jobs = java.util.regex.Pattern.compile(pattern);
+        return bucket == null ? WINDOW : bucket;
     }
 
     /**
@@ -223,23 +181,11 @@ public final class Recorder {
         }
         NAMES.add(method);
         IDS.put(method, id);
-        java.util.regex.Pattern pattern = jobs;
-        int hash = method.indexOf('#');
-        if (pattern != null && hash > 0 && method.charAt(hash + 1) != '<') {
-            String owner = method.substring(0, hash);
-            int nested = owner.indexOf('$');
-            if (pattern.matcher(nested < 0 ? owner : owner.substring(0, nested)).matches()) {
-                JOB_METHODS.mark(JOB_METHODS.seen, id);
-            }
-        }
         return id;
     }
 
     /** Called at the entry of every watched method. */
     public static void hit(int id) {
-        if (jobs != null && CURRENT.get() == null && JOB_METHODS.has(id)) {
-            RAN_JOB.set(Boolean.TRUE);
-        }
         Bucket bucket = current();
         bucket.mark(bucket.seen, id);
     }
@@ -518,9 +464,6 @@ public final class Recorder {
             WINDOW.write(label, TESTS.isEmpty());
             for (Map.Entry<String, Bucket> test : TESTS.entrySet()) {
                 test.getValue().write("test " + test.getKey(), false);
-            }
-            for (Map.Entry<String, Bucket> job : JOBS.entrySet()) {
-                job.getValue().write("job " + job.getKey(), false);
             }
             out.flush();
         } catch (IOException e) {

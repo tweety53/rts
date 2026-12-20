@@ -12,10 +12,6 @@
 //! `select` reads the same from the backend as it is now and names the tests whose observed
 //! code or SQL changed. A change to what `unattributed` saw counts for every test, until it is
 //! told apart.
-//!
-//! With `jobs=<pattern>` in its options the agent keeps apart what a declared scheduled job ran
-//! outside any request (`w job <class>`). Given the graph, `select` charges a change there to the
-//! specs linking the job's `job:` node; a job no such node names counts as `unattributed`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -56,10 +52,6 @@ pub enum Command {
         /// The backend's migrations directory now.
         #[arg(long)]
         migrations: PathBuf,
-        /// The graph (`rts/graph.json`): its `job:` nodes name the specs a scheduled job's
-        /// work counts for. Without it, a change to what a job ran selects every test.
-        #[arg(long)]
-        graph: Option<PathBuf>,
     },
 }
 
@@ -85,19 +77,11 @@ pub fn execute(command: Command) -> Result<String> {
             observed,
             classes,
             migrations,
-            graph,
         } => {
             let text = fs::read_to_string(&observed)
                 .with_context(|| format!("reading {}", observed.display()))?;
             let observation: Observation = serde_json::from_str(&text)?;
-            let jobs = match graph {
-                Some(path) => job_specs(
-                    &fs::read_to_string(&path)
-                        .with_context(|| format!("reading {}", path.display()))?,
-                )?,
-                None => BTreeMap::new(),
-            };
-            let selection = observation.select(&classes, read_migrations(&migrations)?, &jobs)?;
+            let selection = observation.select(&classes, read_migrations(&migrations)?)?;
             Ok(serde_json::to_string_pretty(&selection)?)
         }
     }
@@ -117,12 +101,10 @@ impl Seen {
     }
 }
 
-/// One run: test id -> what its requests saw, job class -> what it ran outside any request,
-/// and the unattributed bucket.
+/// One run: test id -> what its requests saw, and the unattributed bucket.
 #[derive(Default, Debug)]
 pub struct Run {
     pub tests: BTreeMap<String, Seen>,
-    pub jobs: BTreeMap<String, Seen>,
     pub unattributed: Seen,
     /// Lines that say the watching missed something (`!`, `j blind`).
     pub problems: BTreeSet<String>,
@@ -153,12 +135,9 @@ pub fn parse_windows(text: &str, run: &mut Run) {
             lines.clear();
             return;
         };
-        let seen = if let Some(test) = label.strip_prefix("test ") {
-            run.tests.entry(test.to_string()).or_default()
-        } else if let Some(job) = label.strip_prefix("job ") {
-            run.jobs.entry(job.to_string()).or_default()
-        } else {
-            &mut run.unattributed
+        let seen = match label.strip_prefix("test ") {
+            Some(test) => run.tests.entry(test.to_string()).or_default(),
+            None => &mut run.unattributed,
         };
         for line in lines.drain(..) {
             if let Some(method) = line.strip_prefix("m ").or_else(|| line.strip_prefix("r ")) {
@@ -256,9 +235,6 @@ fn counted(sql: &BTreeSet<String>) -> impl Iterator<Item = sql::Named<'_>> {
 pub struct Observation {
     recordings: usize,
     tests: BTreeMap<String, Seen>,
-    /// Job class (`a/b/C`) -> what it ran outside any request.
-    #[serde(default)]
-    jobs: BTreeMap<String, Seen>,
     unattributed: Seen,
     fingerprints: Fingerprints,
     migrations: Vec<Migration>,
@@ -280,29 +256,23 @@ impl Observation {
     fn new(runs: Vec<Run>, classes: &[PathBuf], migrations: Vec<Migration>) -> Result<Self> {
         let drift = drift(&runs);
         let mut tests: BTreeMap<String, Seen> = BTreeMap::new();
-        let mut jobs: BTreeMap<String, Seen> = BTreeMap::new();
         let mut unattributed = Seen::default();
         let mut problems = BTreeSet::new();
         for run in &runs {
             for (test, seen) in &run.tests {
                 tests.entry(test.clone()).or_default().join(seen);
             }
-            for (job, seen) in &run.jobs {
-                jobs.entry(job.clone()).or_default().join(seen);
-            }
             unattributed.join(&run.unattributed);
             problems.extend(run.problems.iter().cloned());
         }
         let all = tests
             .values()
-            .chain(jobs.values())
             .chain([&unattributed])
             .flat_map(|seen| &seen.methods);
         let fingerprints = fingerprints(classes, all)?;
         Ok(Observation {
             recordings: runs.len(),
             tests,
-            jobs,
             unattributed,
             fingerprints,
             migrations,
@@ -331,28 +301,15 @@ impl Observation {
                     .collect::<BTreeSet<_>>().len(),
                 "sql": self.unattributed.sql,
             },
-            "jobs": self.jobs.iter()
-                .map(|(job, seen)| (job, serde_json::json!({
-                    "methods": seen.methods.len(),
-                    "sql": seen.sql.len(),
-                })))
-                .collect::<BTreeMap<_, _>>(),
             "drift": self.drift,
             "problems": self.problems,
         })
     }
 
-    /// `jobs`: job class -> the specs its work counts for (from the graph).
-    fn select(
-        &self,
-        classes: &[PathBuf],
-        migrations: Vec<Migration>,
-        jobs: &BTreeMap<String, Vec<String>>,
-    ) -> Result<Selection> {
+    fn select(&self, classes: &[PathBuf], migrations: Vec<Migration>) -> Result<Selection> {
         let all = self
             .tests
             .values()
-            .chain(self.jobs.values())
             .chain([&self.unattributed])
             .flat_map(|seen| &seen.methods);
         let now = fingerprints(classes, all)?;
@@ -374,49 +331,13 @@ impl Observation {
             }
             reasons.into_iter().collect()
         };
-        // A graph job's own class (its constructor, run at the start) is the job's wherever it ran.
-        let job_class = |method: &String| {
-            let class = method.split_once('#').map_or(method.as_str(), |(c, _)| c);
-            let outer = class.split_once('$').map_or(class, |(c, _)| c);
-            jobs.contains_key(outer).then(|| outer.to_string())
-        };
-        let mut rest = self.unattributed.clone();
-        let mut job_seen = self.jobs.clone();
-        for method in &self.unattributed.methods {
-            if let Some(job) = job_class(method) {
-                rest.methods.remove(method);
-                job_seen
-                    .entry(job)
-                    .or_default()
-                    .methods
-                    .insert(method.clone());
-            }
-        }
-        let mut unattributed = changed(&rest);
-        let mut tests: BTreeMap<String, Vec<String>> = self
+        let unattributed = changed(&self.unattributed);
+        let tests: BTreeMap<String, Vec<String>> = self
             .tests
             .iter()
             .map(|(test, seen)| (test.clone(), changed(seen)))
             .filter(|(_, reasons)| !reasons.is_empty())
             .collect();
-        let mut changed_jobs = BTreeMap::new();
-        for (job, seen) in &job_seen {
-            let reasons = changed(seen);
-            if reasons.is_empty() {
-                continue;
-            }
-            let Some(specs) = jobs.get(job) else {
-                unattributed.extend(reasons.iter().map(|r| format!("job {job}: {r}")));
-                continue;
-            };
-            for spec in specs {
-                tests
-                    .entry(format!("{spec}::"))
-                    .or_default()
-                    .push(format!("job {job}"));
-            }
-            changed_jobs.insert(job.clone(), reasons);
-        }
         let specs = tests
             .keys()
             .map(|test| test.split_once("::").map_or(test.as_str(), |(s, _)| s))
@@ -425,7 +346,6 @@ impl Observation {
         Ok(Selection {
             all: !unattributed.is_empty(),
             unattributed,
-            jobs: changed_jobs,
             specs,
             tests,
         })
@@ -439,64 +359,11 @@ pub struct Selection {
     /// selected.
     pub all: bool,
     pub unattributed: Vec<String>,
-    /// Job class -> what changed in what it ran; the specs linking its graph node are selected
-    /// (as `<spec>::` below).
-    pub jobs: BTreeMap<String, Vec<String>>,
     /// The spec files of the tests below.
     pub specs: BTreeSet<String>,
     /// Test id -> why it is selected. An id with no title (`<spec>::`) is what the spec ran
     /// outside its tests (its hooks), and stands for every test of the spec.
     pub tests: BTreeMap<String, Vec<String>>,
-}
-
-/// The graph's scheduled jobs: for each `job:` node, the class its file holds (`a/b/C`, from
-/// `.../kotlin/a/b/C.kt` or `.../java/a/b/C.java`) -> the specs linking the node.
-pub fn job_specs(graph: &str) -> Result<BTreeMap<String, Vec<String>>> {
-    #[derive(Deserialize)]
-    struct Node {
-        #[serde(default)]
-        files: Vec<String>,
-    }
-    #[derive(Deserialize)]
-    struct Graph {
-        #[serde(default)]
-        vars: BTreeMap<String, String>,
-        #[serde(default)]
-        specs: BTreeMap<String, Vec<String>>,
-        nodes: BTreeMap<String, Node>,
-    }
-    let graph: Graph = serde_json::from_str(graph).context("reading the graph")?;
-    let mut out = BTreeMap::new();
-    for (id, node) in graph.nodes.iter().filter(|(id, _)| id.starts_with("job:")) {
-        let [file] = node.files.as_slice() else {
-            anyhow::bail!(
-                "job node {id} owns {} files, not its one class",
-                node.files.len()
-            );
-        };
-        let file = match file.strip_prefix('$').and_then(|f| f.split_once('/')) {
-            Some((var, rest)) => match graph.vars.get(var) {
-                Some(value) => format!("{value}/{rest}"),
-                None => anyhow::bail!("job node {id}: unknown variable ${var}"),
-            },
-            None => file.clone(),
-        };
-        let class = ["/kotlin/", "/java/"]
-            .iter()
-            .filter_map(|root| file.rsplit_once(root).map(|(_, c)| c))
-            .next()
-            .and_then(|c| c.rsplit_once('.').map(|(c, _)| c))
-            .filter(|c| !c.contains(['*', '{', '?']))
-            .with_context(|| format!("job node {id}: {file} names no one class"))?;
-        let specs = graph
-            .specs
-            .iter()
-            .filter(|(_, links)| links.contains(id))
-            .map(|(spec, _)| spec.clone())
-            .collect();
-        out.insert(class.to_string(), specs);
-    }
-    Ok(out)
 }
 
 fn drift(runs: &[Run]) -> Vec<Drift> {
@@ -611,7 +478,6 @@ mod tests {
                 .iter()
                 .map(|(t, m, s)| (t.to_string(), seen(m, s)))
                 .collect(),
-            jobs: BTreeMap::new(),
             unattributed: seen(unattributed, &[]),
             fingerprints,
             migrations: vec![(
@@ -651,9 +517,7 @@ mod tests {
         // Recorded from the classes as they are: nothing changed.
         let methods = ["x/A#a()V".to_string(), "x/A#b()V".to_string()];
         o.fingerprints = fingerprints(&before, &methods).unwrap();
-        let same = o
-            .select(&before, o.migrations.clone(), &BTreeMap::new())
-            .unwrap();
+        let same = o.select(&before, o.migrations.clone()).unwrap();
         assert!(same.tests.is_empty() && !same.all);
 
         let changed = classes(dir.path(), "two");
@@ -663,7 +527,7 @@ mod tests {
             "2".into(),
             Some("ALTER TABLE users ADD COLUMN x int REFERENCES posts(id);".into()),
         ));
-        let s = o.select(&changed, migrations, &BTreeMap::new()).unwrap();
+        let s = o.select(&changed, migrations).unwrap();
         assert_eq!(s.tests["s.ts::a"], vec!["method x/A#a()V".to_string()]);
         assert!(!s.tests.contains_key("s.ts::b"), "{s:?}");
         assert_eq!(s.tests["t.ts::c"], vec!["migrations".to_string()]);
@@ -673,98 +537,7 @@ mod tests {
         );
         assert!(!s.all);
         o.unattributed.methods.insert("x/A#a()V".into());
-        assert!(
-            o.select(&changed, o.migrations.clone(), &BTreeMap::new())
-                .unwrap()
-                .all
-        );
-    }
-
-    #[test]
-    fn a_job_window_is_kept_apart() {
-        let r = run("w job a/SweepJob\nm a/R#x()V\nt cycle\nw unattributed\nm a/B#c()V");
-        assert_eq!(
-            r.jobs["a/SweepJob"].methods,
-            BTreeSet::from(["a/R#x()V".to_string()])
-        );
-        assert_eq!(
-            r.unattributed.methods,
-            BTreeSet::from(["a/B#c()V".to_string()])
-        );
-    }
-
-    #[test]
-    fn a_change_to_what_a_job_ran_selects_its_specs_or_every_test_when_no_node_names_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let before = classes(dir.path(), "one");
-        let mut o = observation(&[("s.ts::a", &["x/A#b()V"], &[])], &[]);
-        o.jobs.insert(
-            "x/SweepJob".into(),
-            Seen {
-                methods: BTreeSet::from(["x/A#a()V".to_string()]),
-                sql: BTreeSet::from(["t users".to_string()]),
-            },
-        );
-        let methods = ["x/A#a()V".to_string(), "x/A#b()V".to_string()];
-        o.fingerprints = fingerprints(&before, &methods).unwrap();
-        let linked = BTreeMap::from([("x/A".to_string(), vec!["k.ts".to_string()])]);
-        let own_class = Observation {
-            unattributed: Seen {
-                methods: BTreeSet::from(["x/A#a()V".to_string()]),
-                sql: BTreeSet::new(),
-            },
-            ..observation(&[], &[])
-        };
-        let mut u = own_class;
-        u.fingerprints = fingerprints(&before, &methods).unwrap();
-        let s = u
-            .select(&classes(dir.path(), "two"), u.migrations.clone(), &linked)
-            .unwrap();
-        assert!(!s.all, "{s:?}");
-        assert_eq!(s.tests["k.ts::"], vec!["job x/A".to_string()]);
-        classes(dir.path(), "one");
-        let linked = BTreeMap::from([("x/SweepJob".to_string(), vec!["j.ts".to_string()])]);
-        let changed = classes(dir.path(), "two");
-        let s = o.select(&changed, o.migrations.clone(), &linked).unwrap();
-        assert!(!s.all, "{s:?}");
-        assert_eq!(s.tests["j.ts::"], vec!["job x/SweepJob".to_string()]);
-        assert_eq!(s.jobs["x/SweepJob"], vec!["method x/A#a()V".to_string()]);
-        // s.ts::a ran x/A#b()V of the same class, whose outline did not change.
-        assert!(!s.tests.contains_key("s.ts::a"), "{s:?}");
-
-        let mut migrations = o.migrations.clone();
-        migrations.push((
-            "V2__b.sql".into(),
-            "2".into(),
-            Some("ALTER TABLE users ADD COLUMN x int;".into()),
-        ));
-        let s = o.select(&before, migrations, &linked).unwrap();
-        assert_eq!(s.specs, BTreeSet::from(["j.ts".to_string()]));
-
-        let s = o
-            .select(&changed, o.migrations.clone(), &BTreeMap::new())
-            .unwrap();
-        assert!(s.all);
-        assert_eq!(
-            s.unattributed,
-            vec!["job x/SweepJob: method x/A#a()V".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_job_node_names_its_class_and_the_specs_linking_it() {
-        let graph = r#"{"vars": {"B": "be:src/**/kotlin/com/acme"},
-            "specs": {"a.spec.ts": ["job:sweep", "ep:x"], "b.spec.ts": ["ep:x"]},
-            "nodes": {"job:sweep": {"files": ["$B/jobs/SweepJob.kt"]}, "ep:x": {"files": ["$B/x/**"]}}}"#;
-        assert_eq!(
-            job_specs(graph).unwrap(),
-            BTreeMap::from([(
-                "com/acme/jobs/SweepJob".to_string(),
-                vec!["a.spec.ts".to_string()]
-            )])
-        );
-        let glob = r#"{"nodes": {"job:all": {"files": ["be:src/main/kotlin/a/**"]}}}"#;
-        assert!(job_specs(glob).is_err());
+        assert!(o.select(&changed, o.migrations.clone()).unwrap().all);
     }
 
     #[test]

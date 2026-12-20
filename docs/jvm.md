@@ -357,7 +357,7 @@ Limits:
 rts backend record --windows RUN1 --windows RUN2 --classes build/classes/kotlin/main \
   --migrations src/main/resources/db/migration --out observed.json
 rts backend select --observed observed.json --classes build/classes/kotlin/main \
-  --migrations src/main/resources/db/migration --graph rts/graph.json
+  --migrations src/main/resources/db/migration
 ```
 
 Tests that drive a running server from outside (Playwright, through the gateway) are watched on
@@ -395,15 +395,7 @@ server-rendered admin app) cannot pass the header on, and lands in `unattributed
 With every request stamped, what is left in `unattributed` is the start, scheduled jobs, and work
 a request hands to another thread (an executor, an `@Async` method): the agent does not carry a
 request's test across threads. Scheduled jobs that read a table make a migration of that table
-select every test, which is right while nothing says which tests what the job does can reach.
-
-`jobs=<pattern>` in the options declares scheduled jobs: classes whose binary name (`a/b/C`)
-matches, such as `jobs=.*Job`. What a thread runs outside any request while a method of one is
-on its stack (the outermost, when there are several) is that job's, in a window `w job <class>`;
-what sets a job up (its constructor, run at the start) is noted in `unattributed`, and `select`
-counts a method of a job's own class (or a class nested in it) with the job wherever it ran. The graph says which specs a job
-reaches: a `job:` node owns the job's one class file, and the specs that link the node are those
-whose assertions can see what it does.
+select every test, which is right: what the job does can reach any test.
 
 The windows are written every five seconds, so a server stopped without its shutdown hooks
 loses little.
@@ -420,10 +412,7 @@ a method it ran changed or is gone, when the outline of a class it ran a method 
 when the migrations its SQL reaches changed (as in [Migrations](#migrations); what a library
 sent with no code of the project behind it, the ORM's check at the start, counts for no test).
 When any of that changed for `unattributed`, `all` is true: every test that drives the server
-is selected, until that bucket is told apart. When it changed for a job, every test of the specs
-linking the job's `job:` node in `--graph` is selected (as `<spec>::`), and the job is listed
-under `jobs`; a job no node names, or any job when no graph is given, counts as `unattributed`.
-A method or table a job and `unattributed` both saw still selects every test.
+is selected, until that bucket is told apart.
 
 Taken for granted, besides what [Full-context tests](#full-context-tests) takes for granted:
 
