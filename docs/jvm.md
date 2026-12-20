@@ -384,18 +384,11 @@ the header. A suite that sends `<spec>::`, with no title, from outside any test 
 that signs users in) has those requests kept as the spec's own: what they ran selects every test
 of that spec.
 
-Every request the suite sends has to carry the header, or what it ran lands in `unattributed`
-and a change there selects every test. In a Playwright suite that takes more than the default
-context: a spec's own `browser.newContext()`, a page route that answers with `route.continue()`
-or `route.fetch()` (which skip the context's routes), and API calls made from a `beforeAll` all
-need it stamped. A page's service worker goes through the context's routes (Playwright 1.62 and
-later), so a context route that stamps covers it. An app whose own server calls the backend (a
-server-rendered admin app) cannot pass the header on, and lands in `unattributed` too.
-
-With every request stamped, what is left in `unattributed` is the start, scheduled jobs, and work
-a request hands to another thread (an executor, an `@Async` method): the agent does not carry a
-request's test across threads. Scheduled jobs that read a table make a migration of that table
-select every test, which is right: what the job does can reach any test.
+A page's service worker sends its own requests, which Playwright's routes do not see unless
+`PW_EXPERIMENTAL_SERVICE_WORKER_NETWORK_EVENTS=1` is set for the recording run; without it the
+app's requests through its service worker carry no header and land in `unattributed`. An app
+whose own server calls the backend (a server-rendered admin app) cannot pass the header on, and
+lands there too.
 
 The windows are written every five seconds, so a server stopped without its shutdown hooks
 loses little.
