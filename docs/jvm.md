@@ -378,11 +378,9 @@ empty windows.
 
 Per request, Tomcat hands the header to the agent as it starts on the request
 (`CoyoteAdapter.service`), before any filter. Everything that request's thread then runs, and
-the SQL it sends, is the test's, until the thread's next request. What any thread ran before
-the first request came, on any thread, is the start (`w start`): the framework coming up, the
-ORM's check of the tables, the migration tool's catalog queries, start-up beans. The rest is
-`unattributed`: scheduled and background work, work handed to another thread, and requests
-without the header. A suite that sends `<spec>::`, with no title, from outside any test (a `beforeAll`
+the SQL it sends, is the test's, until the thread's next request. The rest is `unattributed`:
+the start, scheduled and background work, work handed to another thread, and requests without
+the header. A suite that sends `<spec>::`, with no title, from outside any test (a `beforeAll`
 that signs users in) has those requests kept as the spec's own: what they ran selects every test
 of that spec.
 
@@ -394,7 +392,7 @@ need it stamped. A page's service worker goes through the context's routes (Play
 later), so a context route that stamps covers it. An app whose own server calls the backend (a
 server-rendered admin app) cannot pass the header on, and lands in `unattributed` too.
 
-With every request stamped, what is left in `unattributed` is scheduled jobs, and work
+With every request stamped, what is left in `unattributed` is the start, scheduled jobs, and work
 a request hands to another thread (an executor, an `@Async` method): the agent does not carry a
 request's test across threads. Scheduled jobs that read a table make a migration of that table
 select every test, which is right while nothing says which tests what the job does can reach.
@@ -426,17 +424,6 @@ is selected, until that bucket is told apart. When it changed for a job, every t
 linking the job's `job:` node in `--graph` is selected (as `<spec>::`), and the job is listed
 under `jobs`; a job no node names, or any job when no graph is given, counts as `unattributed`.
 A method or table a job and `unattributed` both saw still selects every test.
-
-When it changed for the start, `smoke` is true (with the reasons under `start`), not `all`: the
-caller adds its smoke tests, as the graph's `@smoke` does. What the start runs is not any test's
-behaviour; what can go wrong there is that the server no longer starts (or no longer passes its
-start-up checks), and then every test fails, so one test shows it. A catalog query at the start
-(`t *`, which any migration reaches) thus selects the smoke tests, and a migration selects those
-plus the tests whose own requests or jobs name its tables. A method the start and a request both
-ran is still the request's test's, and one the start and `unattributed` both ran still selects
-every test. The start ends with the first request, not with the application being ready: work a
-start-up listener does after the server took a request (a health probe) lands in
-`unattributed`, which is wider, not narrower.
 
 Taken for granted, besides what [Full-context tests](#full-context-tests) takes for granted:
 
