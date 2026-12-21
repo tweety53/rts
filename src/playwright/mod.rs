@@ -312,11 +312,23 @@ fn dev_build(frontend: &Path) -> Result<PathBuf> {
 }
 
 /// A source-map source as a path from the frontend root. Sources are relative to the map's own
-/// directory (`map_dir`, from the root) by the format, and from the root as some Kotlin versions
-/// write them; whichever names a file is taken, else the source as it is.
+/// directory (`map_dir`, from the root) by the format, from the root as some Kotlin versions
+/// write them, and from the module directory (`map_dir` above its `build`) as Kotlin 2.5 writes
+/// them in a single-module project; whichever names a file first is taken, else the source as
+/// it is.
 fn rebase(map_dir: &Path, source: &str, exists: &dyn Fn(&str) -> bool) -> String {
-    match model::normalize(&map_dir.join(source)) {
-        Some(from_map) if exists(&from_map) => from_map,
+    if let Some(from_map) = model::normalize(&map_dir.join(source)).filter(|f| exists(f)) {
+        return from_map;
+    }
+    if exists(source) {
+        return source.to_string();
+    }
+    let module: PathBuf = map_dir
+        .components()
+        .take_while(|c| c.as_os_str() != "build")
+        .collect();
+    match model::normalize(&module.join(source)) {
+        Some(from_module) if exists(&from_module) => from_module,
         _ => source.to_string(),
     }
 }
@@ -648,6 +660,20 @@ mod tests {
             rebase(dir, "NATIVE_IMPLEMENTATIONS.kt", &exists),
             "NATIVE_IMPLEMENTATIONS.kt"
         );
+    }
+
+    #[test]
+    fn sources_are_read_from_the_module_directory_of_a_single_module_build() {
+        // Kotlin 2.5 in a single-module project writes sources from the module directory.
+        let dir = Path::new("webApp/build/compileSync/wasmJs/main/developmentExecutable/kotlin");
+        let exists = |f: &str| f == "webApp/src/wasmJsMain/kotlin/ellinika/App.kt";
+        assert_eq!(
+            rebase(dir, "src/wasmJsMain/kotlin/ellinika/App.kt", &exists),
+            "webApp/src/wasmJsMain/kotlin/ellinika/App.kt"
+        );
+        // The root still wins over the module when it names the file (multi-module layout).
+        let exists = |f: &str| f == "shared/src/A.kt" || f == "webApp/shared/src/A.kt";
+        assert_eq!(rebase(dir, "shared/src/A.kt", &exists), "shared/src/A.kt");
     }
 
     #[test]

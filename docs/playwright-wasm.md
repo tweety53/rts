@@ -60,7 +60,9 @@ working tree, uncommitted changes included.
      build files (see below). Any change to them runs every test.
 2. **Watching the run** (`src/playwright/wasm.rs`). Before the tests start, rts instruments a copy
    of the app's wasm: every function the source map traces to a file of the frontend gets a
-   slot, a byte of a memory the module gains and exports as `rts_hits`, which the function sets
+   slot (a source path is read from the map's directory, else the frontend root, else the
+   module directory above the map's `build/`, as Kotlin 2.5 writes it in a single-module
+   project, so `--frontend-root` can be the Gradle root in every layout), a byte of a memory the module gains and exports as `rts_hits`, which the function sets
    on entry. The bytes are added in front of each body without re-encoding anything, so Wasm GC,
    exceptions and string builtins pass through; the extra memory needs multi-memory when the
    module has a memory of its own (Kotlin/Wasm imports one), which current browsers have.
